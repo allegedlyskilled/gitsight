@@ -15,7 +15,7 @@ It needs `git`. Pull requests also need the GitHub CLI (`gh`), signed in; withou
 
 ## The band
 
-The band sits above the prompt. It shows the repo, its branch, how far it is ahead of or behind its upstream, and buttons to commit, pull, push and review. When the branch has an open pull request, the band shows its number and check status too. Repos with a remote are fetched in the background every 3 minutes.
+The band sits above the prompt. It shows the repo, its branch, how far it is ahead of or behind its upstream, and buttons to commit, pull, push and review. When the branch has an open pull request, the band shows its number and check status too. Repos with a remote are fetched in the background every 3 minutes. When other plugins draw bands too, theirs keep their order at the top, and the bands from this marketplace sit below them with gitsight first and threads last, nearest the prompt.
 
 ## The pane
 

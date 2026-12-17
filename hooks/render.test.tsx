@@ -556,3 +556,24 @@ test('Changes and Graph offer a push when commits are waiting, and pressing it p
   expect(await ui.find({ key: 'push' })).toBeUndefined()
   await ui.unmount()
 })
+
+// The rows the band stacks after gitsight's list hook has run on `plugins`.
+async function stack($: any, on: any, plugins: string[]) {
+  let got: any[] = []
+  on('ui.render', { component: 'AbovePromptList' }, (_: unknown, e: { props: { rows: any[] } }) => {
+    got = e.props.rows
+    return { type: 'Box' }
+  })
+  await start($, on)
+  const rows = plugins.map(plugin => ({ plugin, tree: { type: 'Text', children: [plugin] } }))
+  await $.ui.render({ ...BAND, component: 'AbovePromptList', requestId: 'band', props: { ...BAND.props, rows } })
+  return got.map(r => r.plugin)
+}
+
+test('our bands sit below third-party ones, gitsight then threads, whatever order they arrive in', async ($, on) => {
+  expect(await stack($, on, ['threads@allegedlyskilled', 'gitsight', 'ponytail', 'other'])).toEqual(['ponytail', 'other', 'gitsight', 'threads@allegedlyskilled'])
+})
+
+test('without a gitsight row the band is left as it came', async ($, on) => {
+  expect(await stack($, on, ['threads', 'ponytail'])).toEqual(['threads', 'ponytail'])
+})

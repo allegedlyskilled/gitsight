@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import { applyKey, applyKeyToSelection, layout } from './editor'
-import { pushLabel } from './register'
+import { orderBands, pushLabel } from './register'
 import { fileCounts, fitLeft, middle, commitText, parseGraph, parsePrs, parseStatus, prStatus, summary, wrapLines } from './parse'
 
 test('status: branch with upstream, ahead and behind, staged, renamed and untracked files', () => {
@@ -121,4 +121,16 @@ test('the push button says what pushing will do, and hides with nothing to push'
   expect(pushLabel({ upstream: 'origin/main', ahead: 0, behind: 3 }, true)).toBeNull()
   expect(pushLabel({ upstream: 'origin/main', ahead: 2, behind: 0 }, true)).toBe('[↑ Push 2]')
   expect(pushLabel({ upstream: 'origin/main', ahead: 2, behind: 1 }, true)).toBe('[⇅ Pull 1, push 2]')
+})
+
+test('orderBands is idempotent, drops nothing, and leaves a list with none of ours alone', () => {
+  const rows = (names: string[]) => names.map(plugin => ({ plugin }))
+  const names = (rs: { plugin: string }[]) => rs.map(r => r.plugin)
+  for (const input of [['threads', 'gitsight', 'ponytail'], ['gitsight', 'a', 'threads', 'b'], ['a', 'b']]) {
+    const once = orderBands(rows(input))
+    expect(names(once).slice().sort()).toEqual(input.slice().sort())
+    expect(names(orderBands(once))).toEqual(names(once))
+  }
+  expect(names(orderBands(rows(['threads', 'gitsight', 'ponytail'])))).toEqual(['ponytail', 'gitsight', 'threads'])
+  expect(names(orderBands(rows(['b', 'a'])))).toEqual(['b', 'a'])
 })

@@ -506,6 +506,15 @@ async function syncRepo($: $, repo: Repo) {
 
 // What pushing this repo means now, as a button label, or null with nothing to push.
 // `hasCommits`: a repo with no commit yet has nothing to publish.
+// shortcut: this list is copied in gitsight and threads; keep both in step, and add any new allegedlyskilled band mod to it.
+const BANDS = ['gitsight', 'threads']
+// An installed plugin may be named `name@marketplace`; the part before the @ is what BANDS lists.
+const bandRank = (r: { plugin: string }) => BANDS.indexOf(r.plugin.split('@')[0]!)
+// Every third-party row in its order, then ours in BANDS order. Idempotent, so both mods can run it.
+export function orderBands<R extends { plugin: string }>(rows: readonly R[]): R[] {
+  return [...rows.filter(r => bandRank(r) < 0), ...rows.filter(r => bandRank(r) >= 0).sort((a, b) => bandRank(a) - bandRank(b))]
+}
+
 export function pushLabel(repo: Pick<Repo, 'upstream' | 'ahead' | 'behind'>, hasCommits: boolean): string | null {
   if (repo.upstream === null) return hasCommits ? '[☁ Publish]' : null
   if (repo.ahead === 0) return null
@@ -1011,13 +1020,12 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // The band stacks one row per plugin; gitsight's goes last, next to the prompt it acts on.
+  // Third-party bands stay on top in their order; ours sit below them in BANDS order. threads runs the same function.
   on('ui.render', { component: 'AbovePromptList' }, ($, e, next) => {
     const rows = e.props.rows
-    const ours = rows.filter(r => r.plugin === 'gitsight')
-
-    return next({ ...e, props: { ...e.props, rows: [...rows.filter(r => r.plugin !== 'gitsight'), ...ours] } })
-  })
+    if (!rows.some(r => bandRank(r) === BANDS.indexOf('gitsight'))) return next(e)
+    return next({ ...e, props: { ...e.props, rows: orderBands(rows) } })
+  }).catch(($, e, next) => next(e))
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     terminalColumns = e.props.bodyColumns
