@@ -354,6 +354,32 @@ test('a branch Claude creates gets the prefix when branches are allowed', async 
   expect(calls.at(-1)?.command).toBe('cd /w/app && git switch -c dev/fix-login')
 })
 
+test('a rewrite of unpushed commits runs without asking; one a remote has still asks', async ($, on) => {
+  // An ask nobody answers here counts as Block, so a refusal means gitsight asked.
+  const ran: string[] = []
+  const calls: any[] = []
+  let isPushed = false
+  await start($, on, ['app'], argv => {
+    if (argv[3] !== 'rev-list') return undefined
+    ran.push(argv.slice(1).join(' '))
+    return { exitCode: 0, stdout: isPushed && argv.includes('--not') ? '0\n' : '1\n' }
+  }, false, [], {}, calls)
+
+  const amended = await $.tool.call({ tool: 'Bash', command: 'git add -A && git commit --amend --no-edit' })
+  expect(JSON.stringify(amended)).not.toMatch(/gitsight/)
+  expect(calls.at(-1)?.command).toBe('git add -A && git commit --amend --no-edit')
+  expect(ran).toContain('-C /w/app rev-list --count -1 HEAD --not --remotes')
+
+  // A call before it could move HEAD, so the look taken beforehand doesn't count.
+  const afterSwitch = await $.tool.call({ tool: 'Bash', command: 'git checkout dev && git commit --amend --no-edit' })
+  expect(JSON.stringify(afterSwitch)).toMatch(/declined/)
+
+  isPushed = true
+  const reset = await $.tool.call({ tool: 'Bash', command: 'git reset --soft HEAD~1' })
+  expect(JSON.stringify(reset)).toMatch(/declined/)
+  expect(ran).toContain('-C /w/app rev-list --count HEAD~1..HEAD --not --remotes')
+})
+
 test('seated above the prompt, the pane offers full screen; docked, it does not', async ($, on) => {
   await start($, on)
   const docked = await $.ui.mount(PANE)

@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { gitCalls, groupOf, isBranchName, isProtected, newBranchName, repoAt, withPrefix } from './rules'
+import { gitCalls, groupOf, isBranchName, isProtected, newBranchName, repoAt, rewrittenRange, withPrefix } from './rules'
 
 test('finds the git calls in a shell command and the folder each runs in', () => {
   const calls = gitCalls('cd app && git add -A && git -C ../lib commit -m "x; y" | cat; FOO=1 git push', '/w')
@@ -35,6 +35,22 @@ test('sorts git calls into rule groups', () => {
   expect(g('add -A')).toBe(null)
   expect(g('stash drop')).toBe('discard')
   expect(g('stash')).toBe(null)
+})
+
+test('the commits a history call rewrites, or null when it cannot tell', () => {
+  const r = (cmd: string) => rewrittenRange(cmd.split(' '))
+
+  expect(r('commit --amend --no-edit')).toEqual(['-1', 'HEAD'])
+  expect(r('reset --soft HEAD~2')).toEqual(['HEAD~2..HEAD'])
+  expect(r('reset HEAD~1')).toEqual(['HEAD~1..HEAD'])
+  expect(r('rebase origin/main')).toEqual(['origin/main..HEAD'])
+  expect(r('rebase')).toBe(null)
+  expect(r('rebase -i main')).toBe(null)
+  expect(r('rebase --onto main old')).toBe(null)
+  expect(r('rebase main topic')).toBe(null)
+  expect(r('reset -N HEAD~1')).toBe(null)
+  expect(r('merge main')).toBe(null)
+  expect(r('cherry-pick abc')).toBe(null)
 })
 
 test('protected branch patterns and the innermost repo', () => {

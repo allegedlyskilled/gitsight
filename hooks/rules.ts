@@ -105,6 +105,22 @@ export function groupOf(args: string[]): GitGroup | null {
   }
 }
 
+// The commits a history call rewrites or drops, as `git rev-list` arguments: an amend's HEAD,
+// a soft or mixed reset's `<ref>..HEAD`, a plain `rebase <upstream>`'s range. Null for any
+// other call or form (merge, -i, --onto, a second branch...), which keeps asking.
+export function rewrittenRange(args: readonly string[]): string[] | null {
+  const [sub, ...rest] = args
+  const refs = rest.filter(a => !a.startsWith('-'))
+  const flags = rest.filter(a => a.startsWith('-'))
+  if (sub === 'commit' && flags.includes('--amend')) return ['-1', 'HEAD']
+  // A path given without `--` fails as a ref, and a failure asks.
+  if (sub === 'reset' && flags.every(f => ['--soft', '--mixed', '-q', '--quiet'].includes(f)) && refs.length <= 1) {
+    return [`${refs[0] ?? 'HEAD'}..HEAD`]
+  }
+  if (sub === 'rebase' && flags.length === 0 && refs.length === 1) return [`${refs[0]}..HEAD`]
+  return null
+}
+
 // The name a branch-creating call gives the new branch, or null when it creates none.
 export function newBranchName(args: readonly string[]): string | null {
   const [sub, ...rest] = args

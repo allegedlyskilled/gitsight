@@ -43,6 +43,8 @@ Each git action Claude takes is allowed, asked about, or blocked. The defaults:
 | Switch or delete branches | Allow |
 | Rewrite or merge history | Ask |
 
+Rewriting history only asks when a remote has the commits involved: `commit --amend`, a soft or mixed `reset` and a plain `rebase <upstream>` run without asking while none of the commits they rewrite or drop is on a remote-tracking branch.
+
 You can also make a repo read-only for Claude, protect branches so Claude has to branch off before editing, and set a branch prefix (`dev/`) that new branches get. Rules set for every repo apply unless a repo has its own. They're saved for every session, and a session that's already open picks up changes when it restarts.
 
 ## Save points

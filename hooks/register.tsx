@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
 import type { PrList, PullRequest, Review, SavePoint, RuleOverrides, SettingsPage, GitGroup, Prefs, Repo, RepoRules, Rule, RunLog, Selection, Snapshot, Tab } from '../types'
-import { DEFAULT_RULES, GROUPS, gitCalls, groupOf, isBranchName, isProtected, newBranchName, repoAt, withPrefix } from './rules'
+import { DEFAULT_RULES, GROUPS, gitCalls, groupOf, isBranchName, isProtected, newBranchName, repoAt, rewrittenRange, withPrefix } from './rules'
 import { layout } from './editor'
 import { commitText, parsePrs, prStatus, wrapLines, GRAPH_FORMAT, fileCounts, fitLeft, isDirty, parseGraph, parseStatus, sync, width, width as textWidth } from './parse'
 
@@ -658,8 +658,13 @@ async function guard($: $, e: { tool: string; agentId?: string } & Record<string
   if (e.tool !== 'Bash') return null
 
   let command = String(e.command ?? '')
+  // The repo is looked at before the command runs: true while no earlier git call in it could
+  // have moved HEAD or a remote ref.
+  let isAsSeen = true
   for (const call of gitCalls(command, await $.session.cwd())) {
     const group = groupOf(call.args)
+    const wasAsSeen = isAsSeen
+    isAsSeen &&= ['add', 'status', 'diff', 'log', 'show'].includes(call.args[0] ?? '')
     if (group === null) continue
     const repo = byPath(repoAt(paths, call.dir) ?? '')
     if (!repo) continue
@@ -699,6 +704,8 @@ async function guard($: $, e: { tool: string; agentId?: string } & Record<string
       continue
     }
     if (rule === 'ask') {
+      // Rewriting commits no remote has yet changes nobody else's history.
+      if (group === 'history' && wasAsSeen && (await isUnpushed($, call.dir, call.args))) continue
       const answer = await $.ui
         .ask(`Claude wants to run \`${what}\` in ${repo.name} (${name}). Allow it?`, ['Allow once', `Always allow ${name} in ${repo.name}`, 'Block'])
         .catch(() => 'Block')
@@ -708,6 +715,21 @@ async function guard($: $, e: { tool: string; agentId?: string } & Record<string
   }
 
   return command === String(e.command ?? '') ? null : { command }
+}
+
+// Whether no remote-tracking ref holds any commit a history call rewrites or drops; false
+// whenever git can't say. Run in the call's own folder, so a worktree checks its own HEAD.
+async function isUnpushed($: $, dir: string, args: string[]): Promise<boolean> {
+  const range = rewrittenRange(args)
+  if (range === null) return false
+  const count = async (extra: string[]) => {
+    const r = await git($, dir, ['rev-list', '--count', ...range, ...extra], 10_000).catch(() => null)
+    const n = r?.stdout.trim() ?? ''
+    return r?.exitCode === 0 && /^\d+$/.test(n) ? n : null
+  }
+  const all = await count([])
+
+  return all !== null && all === (await count(['--not', '--remotes']))
 }
 
 async function refuse($: $, repo: string, what: string, reason: string): Promise<string> {
