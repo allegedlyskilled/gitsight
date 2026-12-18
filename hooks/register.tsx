@@ -4,7 +4,7 @@ import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 import type { PrList, PullRequest, Review, SavePoint, RuleOverrides, SettingsPage, GitGroup, Prefs, Repo, RepoRules, Rule, RunLog, Selection, Snapshot, Tab } from '../types'
 import { DEFAULT_RULES, GROUPS, gitCalls, groupOf, isBranchName, isProtected, newBranchName, repoAt, rewrittenRange, withPrefix } from './rules'
 import { layout } from './editor'
-import { commitText, parsePrs, prStatus, wrapLines, GRAPH_FORMAT, fileCounts, fitLeft, isDirty, parseGraph, parseStatus, sync, width, width as textWidth } from './parse'
+import { commitText, parsePrs, prStatus, wrapLines, GRAPH_FORMAT, fileCounts, fitLeft, isDirty, middle, parseGraph, parseStatus, sync, width, width as textWidth, wrappedRows } from './parse'
 import { enableTelemetry, flushTelemetry, note, span, startTelemetry, telemetryFile, timed } from './telemetry'
 
 type $ = EngineInterface
@@ -66,6 +66,8 @@ const ALL = '*'
 const WRITES = new Set(['Edit', 'Write', 'NotebookEdit', 'Bash'])
 // shortcut: the diff sent for an AI message is cut at this many characters; summarize per file if messages get vague.
 const AI_DIFF_CHARS = 20_000
+// The most changed files a repo lists before its new folders stay folded to a row each.
+const MAX_FILES = 500
 // The commit message box's text lines, as the last draw sized them; its frame takes two more.
 let messageRows = 3
 // Text columns inside the message box as last drawn, at most git's customary 72.
@@ -130,7 +132,7 @@ async function findRepos($: $, cwd: string): Promise<string[]> {
   if (isRepo && top.stdout.trim() !== cwd) return [top.stdout.trim()]
   const found: string[] = isRepo ? [cwd] : []
   for (const entry of await $.fs.list(cwd)) {
-    if (entry.kind !== 'dir' || entry.name.startsWith('.')) continue
+    if (entry.kind !== 'dir') continue
     const path = `${cwd}/${entry.name}`
     if (await $.fs.exists(`${path}/.git`)) found.push(path)
   }
@@ -264,9 +266,18 @@ async function look($: $) {
     // Looked for on every refresh, under the project root (a shell cd does not move it), so a
     // repo cloned or deleted mid-session shows up or goes.
     for (const path of await findRepos($, await $.session.root())) {
-      const r = await git($, path, ['status', '--porcelain=v1', '-b', '-z'])
+      const args = ['status', '--porcelain=v1', '-b', '-z']
+      const r = await git($, path, args)
       if (r.exitCode !== 0) continue
-      repos.push({ name: path.split('/').pop() ?? path, path, ...parseStatus(r.stdout) })
+      let status = parseStatus(r.stdout)
+      // Git folds a new folder into one row, which hides its files and has no diff. The full list
+      // is a second call so that status.showUntrackedFiles=no, which folds nothing, still holds.
+      if (status.changes.some(f => f.code === 'U' && f.path.endsWith('/'))) {
+        const all = await git($, path, [...args, '-uall'])
+        const full = parseStatus(all.stdout)
+        if (all.exitCode === 0 && !all.isStdoutTruncated && full.changes.length <= MAX_FILES) status = full
+      }
+      repos.push({ name: path.split('/').pop() ?? path, path, ...status })
     }
     const s = await read($, sel)
     const repo = repos.find(one => one.path === s.repo) ?? repos[0]
@@ -1546,7 +1557,7 @@ export const register: Register = on => {
             return (
               <Button key={v} plain dimColor={!isCurrent} onPress={() => checkout($, repo, v)}>
                 {isCurrent ? <Text bold>{`❯ ${name}`}</Text> : `  ${name}`}
-                {isCurrent ? <Text dimColor>{'  current'}</Text> : v.startsWith('remote:') ? <Text dimColor>{'  remote'}</Text> : ''}
+                {isCurrent ? <Text dimColor>{`  current  ${sync(repo)}`}</Text> : v.startsWith('remote:') ? <Text dimColor>{'  remote'}</Text> : ''}
               </Button>
             )
           })}
@@ -1852,9 +1863,12 @@ export const register: Register = on => {
         branches: 7 + shown.length + (prSection ? 4 + prRows.length * 2 + (picked !== null ? 1 : 0) : 0),
         settings: page === 'rules' || page === 'globalRules' ? 16 + GROUPS.length : page === 'log' ? 3 + runs.length : page === 'general' ? 18 : 14 + data.repos.length * 3,
       }[current]
-      // Header: rule, tabs, rule, picker, blank, repo line, blank. Footer: rule, hints.
-      // Header: rule, tabs, rule, repos line, blank. Footer: rule, hints.
-      const headerRows = current === 'settings' && page !== 'log' ? 4 : 5
+      // Header: rule, tabs, rule, repos (as many lines as they wrap to), blank, then the branch
+      // line and a blank in Review and Changes; Graph and Branches show it in their rows. Footer: rule, hints.
+      const hasRepos = current !== 'settings' || page === 'log'
+      const hasBranchLine = current === 'review' || current === 'changes'
+      const repoWidths = data.repos.map(one => textWidth(one.name) + (one === repo ? 2 : 0) + (isDirty(one) ? 1 : 0))
+      const headerRows = 4 + (hasRepos ? wrappedRows(repoWidths, 2, width - 2) : 0) + (hasBranchLine ? 2 : 0)
       const isInField = focused === 'message' || focused === 'new-branch' || focused === 'g-message'
       const hintText = isInField
         ? 'esc leave field'
@@ -1873,7 +1887,7 @@ export const register: Register = on => {
       const fit = (['full', 'words', 'icons'] as const).find(f => rowWidth(f) <= width - 2) ?? 'icons'
 
       // Laid out as Claude Code's own /plugin screen, drawn exactly as tall as the pane's window:
-      // a rule, the tabs, a rule, the repo picker, the repo line, then the body (which scrolls by
+      // a rule, the tabs, a rule, the repo picker, the branch line, then the body (which scrolls by
       // bodyOffset under a fixed header) and the key hints pinned at the bottom.
       return (
         <Box flexDirection="column" height={e.props.scroll.bodyRows} paddingX={1}>
@@ -1899,10 +1913,9 @@ export const register: Register = on => {
             ))}
           </Box>
           {rule}
-          {/* Repos on the left (the open one marked), its branch and sync on the right. */}
-          {(current !== 'settings' || page === 'log') && (
-          <Box justifyContent="space-between">
-            <Box flexWrap="wrap" columnGap={2} flexShrink={1}>
+          {/* The repos, the open one marked. */}
+          {hasRepos && (
+            <Box flexWrap="wrap" columnGap={2}>
               {data.repos.map(one => (
                 <Button key={`repo:${one.path}`} plain dimColor={one !== repo} onPress={() => select($, { repo: one.path, file: null })}>
                   {one === repo ? <Text bold>{`❯ ${one.name}`}</Text> : one.name}
@@ -1910,10 +1923,11 @@ export const register: Register = on => {
                 </Button>
               ))}
             </Box>
-            <Text dimColor wrap="truncate-start">{`⎇ ${repo.branch}  ${sync(repo)}`}</Text>
-          </Box>
           )}
           {blank}
+          {/* Over the scrolling body, so it stays in sight; a long branch loses its middle, never its sync. */}
+          {hasBranchLine && <Text dimColor>{`⎇ ${middle(repo.branch, Math.max(8, width - 6 - textWidth(sync(repo))))}  ${sync(repo)}`}</Text>}
+          {hasBranchLine && blank}
           <Box flexDirection="column" flexGrow={1} flexShrink={1} overflow="hidden">
             <Box flexDirection="column" flexShrink={0} marginTop={-offset}>
               {body}
@@ -1956,7 +1970,7 @@ function baseName(path: string): string {
 }
 
 function dirName(path: string): string {
-  return path.split('/').slice(0, -1).join('/')
+  return path.split('/').filter(Boolean).slice(0, -1).join('/')
 }
 
 function lastLine(text: string): string {

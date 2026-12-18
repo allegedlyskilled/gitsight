@@ -100,6 +100,21 @@ export function middle(text: string, max: number): string {
   return `${chars.slice(0, head).join('')}…${chars.slice(chars.length - (max - 1 - head)).join('')}`
 }
 
+// The lines a wrapping row takes: items of these widths, `gap` apart, in `room` columns.
+export function wrappedRows(widths: readonly number[], gap: number, room: number): number {
+  let rows = 1
+  let used = 0
+  for (const w of widths) {
+    if (used > 0 && used + gap + w > room) {
+      rows++
+      used = 0
+    }
+    used += (used > 0 ? gap : 0) + w
+  }
+
+  return rows
+}
+
 // Fits the band's left side into `room` columns: file counts go first, then sync, then the
 // branch is cut in the middle (never under 8); a name still too long is cut by the Text.
 export function fitLeft(name: string, branch: string, syncText: string, counts: string, room: number) {

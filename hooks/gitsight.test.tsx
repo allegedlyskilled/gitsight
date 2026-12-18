@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 
 import { applyKey, applyKeyToSelection, layout } from './editor'
 import { orderBands, pushLabel } from './register'
-import { fileCounts, fitLeft, middle, commitText, parseGraph, parsePrs, parseStatus, prStatus, summary, wrapLines } from './parse'
+import { fileCounts, fitLeft, middle, commitText, parseGraph, parsePrs, parseStatus, prStatus, summary, wrapLines, wrappedRows } from './parse'
 
 test('status: branch with upstream, ahead and behind, staged, renamed and untracked files', () => {
   const out = [
@@ -58,6 +58,13 @@ test('long names: the branch loses its middle, counts give way first', () => {
   expect(narrow.sync).toBe('⇣0 ⇡1')
   expect(narrow.branch).toMatch(/^dev\/.*….*q7w2$/)
   expect(fitLeft('app', 'dev/place-rewrite-q7w2', '⇣0 ⇡1', '+1 !2', 14).branch.length).toBe(8)
+})
+
+test('a wrapping row counts the lines it takes', () => {
+  expect(wrappedRows([], 2, 20)).toBe(1)
+  expect(wrappedRows([9, 9], 2, 20)).toBe(1)
+  expect(wrappedRows([9, 10], 2, 20)).toBe(2)
+  expect(wrappedRows([30, 5, 5], 2, 20)).toBe(2)
 })
 
 test('a long commit message line breaks at spaces to fit the box', () => {

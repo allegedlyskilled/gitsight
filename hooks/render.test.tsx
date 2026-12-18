@@ -104,6 +104,14 @@ test('a workspace that is itself a repo shows one repo and counts the rest', asy
   await ui.unmount()
 })
 
+test('a repo whose folder name starts with a dot is listed', async ($, on) => {
+  await start($, on, ['.github'])
+  const ui = await $.ui.mount(BAND)
+
+  expect(await ui.find({ type: 'Text', text: /▣ \.github/ })).toBeDefined()
+  await ui.unmount()
+})
+
 test('the band follows the repo Claude edits', async ($, on) => {
   await start($, on, ['app', 'lib'])
   await $.tool.call({ tool: 'Edit', file_path: '/w/lib/x.ts', old_string: 'a', new_string: 'b' })
@@ -197,7 +205,7 @@ test('the sidebar draws every tab', async ($, on) => {
   await ui.press({ key: 'tab-graph' })
   expect(await ui.find({ type: 'Text', text: /Fix it/ })).toBeDefined()
   await ui.press({ key: 'tab-branches' })
-  expect(await ui.find({ key: 'local:main' })).toBeDefined()
+  expect((await ui.find({ key: 'local:main' }))?.text).toMatch(/main  current  ⇣0 ⇡1/)
   expect(await ui.find({ key: 'remote:origin/main' })).toBeUndefined()
   await ui.press({ key: 'tab-settings' })
   await ui.press({ key: 'set:page:log' })
@@ -300,6 +308,54 @@ test('local telemetry is off by default and writes nothing', async ($, on) => {
   await start($, on)
   await $.turn.start({ turnId: 't1' } as any)
   expect(files).toEqual({})
+})
+
+test('only Review and Changes have a branch line, and a long branch keeps its sync', async ($, on) => {
+  const branch = `dev/${'long-'.repeat(30)}name`
+  await start($, on, ['app', 'lib'], argv =>
+    argv[3] === 'status' ? { exitCode: 0, stdout: `## ${branch}...origin/x [ahead 1]\0 M src/a.ts\0` } : undefined,
+  )
+  const ui = await $.ui.mount(PANE)
+  for (const tab of ['review', 'changes']) {
+    await ui.press({ key: `tab-${tab}` })
+    const line = (await ui.find({ type: 'Text', text: /^⎇ dev\// }))?.text ?? ''
+    expect(line).toMatch(/…\S*name  ⇣0 ⇡1$/)
+    expect(line.length).toBeLessThanOrEqual(78)
+  }
+  for (const tab of ['graph', 'branches', 'settings']) {
+    await ui.press({ key: `tab-${tab}` })
+    expect(await ui.find({ type: 'Text', text: /^⎇ dev\// })).toBeUndefined()
+  }
+  await ui.unmount()
+})
+
+test('a new folder lists its files, each with a diff', async ($, on) => {
+  await start($, on, ['app'], argv => {
+    if (argv[3] === 'status') return { exitCode: 0, stdout: argv.includes('-uall') ? '## main\0?? docs/a.md\0?? docs/b.md\0' : '## main\0?? docs/\0' }
+    if (argv[3] === 'diff' && argv.at(-1) === 'docs/b.md') return { exitCode: 1, stdout: '--- /dev/null\n+++ b/docs/b.md\n@@ -0,0 +1 @@\n+hello\n' }
+    return undefined
+  })
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'tab-changes' })
+  expect(await ui.find({ key: 'c:docs/a.md' })).toBeDefined()
+  expect(await ui.find({ key: 'c:docs/' })).toBeUndefined()
+  await ui.press({ key: 'c:docs/b.md' })
+
+  expect(await ui.find({ type: 'Text', text: /No textual diff/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a new folder with too many files to draw stays one row, named once', async ($, on) => {
+  const files = Array.from({ length: 501 }, (_, i) => `?? deps/${i}.js\0`).join('')
+  await start($, on, ['app'], argv =>
+    argv[3] === 'status' ? { exitCode: 0, stdout: `## main\0${argv.includes('-uall') ? files : '?? deps/\0'}` } : undefined,
+  )
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'tab-changes' })
+
+  expect((await ui.find({ key: 'c:deps/' }))?.text).toMatch(/^\s*U\s+deps\s*$/)
+  expect(await ui.find({ key: 'c:deps/0.js' })).toBeUndefined()
+  await ui.unmount()
 })
 
 test('a diff has its own way out, and the pane draws no Close button', async ($, on) => {
