@@ -257,9 +257,49 @@ test('Settings saves a choice for every session', async ($, on) => {
   await ui.press({ key: 'set:page:general' })
   await ui.press({ key: 'set:zero:off' })
 
-  expect(saved.at(-1)).toEqual({ fetchMinutes: 3, followClaude: true, showZeroSync: false, autoSave: true })
+  expect(saved.at(-1)).toEqual({ fetchMinutes: 3, followClaude: true, showZeroSync: false, autoSave: true, telemetry: false })
   expect((await ui.find({ key: 'set:zero:off' }))?.text).toMatch(/● Off/)
   await ui.unmount()
+})
+
+// The plugin's data folder, its manifest and the files written there, by path.
+function disk(on: any) {
+  const files: Record<string, string> = {}
+  on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_DATA: '/data' } }))
+  on('fs.read', () => ({ value: '{"version":"9.9.9"}' }))
+  on('fs.write', (_: unknown, e: { path: string; text: string }) => {
+    files[e.path] = e.text
+    return { value: undefined }
+  })
+  return files
+}
+
+test('local telemetry, once on, writes hook and git timings to the data folder, and no paths', async ($, on) => {
+  const files = disk(on)
+  await start($, on)
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'tab-settings' })
+  await ui.press({ key: 'set:page:general' })
+  await ui.press({ key: 'set:telemetry:on' })
+  await $.turn.start({ turnId: 't1' } as any)
+  await ui.press({ key: 'set:telemetry:off' })
+  await ui.unmount()
+
+  const [path, text] = Object.entries(files)[0]!
+  expect(path).toMatch(/^\/data\/telemetry\/.+\.jsonl$/)
+  const lines = text.trim().split('\n').map(l => JSON.parse(l))
+  expect(lines[0]).toMatchObject({ ev: 'telemetry.on', version: '9.9.9' })
+  expect(lines.find(l => l.ev === 'turn.start')?.ms).toBeGreaterThanOrEqual(0)
+  const { hooks } = lines.at(-1)
+  expect(Object.keys(hooks).some(k => k.startsWith('git '))).toBe(true)
+  expect(text).not.toMatch(/\/w\/app/)
+})
+
+test('local telemetry is off by default and writes nothing', async ($, on) => {
+  const files = disk(on)
+  await start($, on)
+  await $.turn.start({ turnId: 't1' } as any)
+  expect(files).toEqual({})
 })
 
 test('a diff has its own way out, and the pane draws no Close button', async ($, on) => {

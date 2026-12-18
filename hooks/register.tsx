@@ -5,6 +5,7 @@ import type { PrList, PullRequest, Review, SavePoint, RuleOverrides, SettingsPag
 import { DEFAULT_RULES, GROUPS, gitCalls, groupOf, isBranchName, isProtected, newBranchName, repoAt, rewrittenRange, withPrefix } from './rules'
 import { layout } from './editor'
 import { commitText, parsePrs, prStatus, wrapLines, GRAPH_FORMAT, fileCounts, fitLeft, isDirty, parseGraph, parseStatus, sync, width, width as textWidth } from './parse'
+import { enableTelemetry, flushTelemetry, note, span, startTelemetry, telemetryFile, timed } from './telemetry'
 
 type $ = EngineInterface
 
@@ -49,7 +50,7 @@ const log = atom({ plugin: 'gitsight', key: 'log' } as const, [] as RunLog[])
 // The sidebar body's own scroll: the pane is drawn exactly as tall as its window so the
 // header and the key-hint footer stay put, and the body between them scrolls by this.
 const bodyOffset = atom({ plugin: 'gitsight', key: 'bodyOffset' } as const, 0)
-const DEFAULTS: Prefs = { fetchMinutes: 3, followClaude: true, showZeroSync: true, autoSave: true }
+const DEFAULTS: Prefs = { fetchMinutes: 3, followClaude: true, showZeroSync: true, autoSave: true, telemetry: false }
 // Save points kept per repo, under refs/gitsight/saves/<ms>: out of the stash, the graph and the
 // branch list. Older ones are deleted.
 const SAVE_KEEP = 20
@@ -138,12 +139,27 @@ async function findRepos($: $, cwd: string): Promise<string[]> {
 }
 
 async function git($: $, repo: string, args: string[], timeoutMs = 30_000, env: Record<string, string> = {}) {
-  return $.process.run(['git', '-C', repo, ...args], {
-    // No prompt may ever wait on a person: a remote that needs a password or an SSH
-    // passphrase fails fast instead of hanging until the timeout.
-    env: { GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'ssh -o BatchMode=yes', ...env },
-    timeoutMs,
-  })
+  return ran(
+    `git ${args[0]}`,
+    $.process.run(['git', '-C', repo, ...args], {
+      // No prompt may ever wait on a person: a remote that needs a password or an SSH
+      // passphrase fails fast instead of hanging until the timeout.
+      env: { GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'ssh -o BatchMode=yes', ...env },
+      timeoutMs,
+    }),
+  )
+}
+
+// A command's time in the local telemetry, under its first word only. A non-zero exit is an answer, not a failure.
+function ran<T>(name: string, run: Promise<T>): Promise<T> {
+  const t = performance.now()
+  return run.then(
+    r => (timed(name, performance.now() - t), r),
+    err => {
+      timed(name, performance.now() - t, err)
+      throw err
+    },
+  )
 }
 
 // Adds a line to Activity, stamped with the time; the last 50 are kept.
@@ -165,7 +181,7 @@ async function act($: $, repo: string, args: string[], done: string, timeoutMs?:
 
 // Runs the GitHub CLI in a repo, never waiting on a prompt (a missing login fails at once).
 function gh($: $, repo: string, args: string[], timeoutMs = 30_000) {
-  return $.process.run(['gh', ...args], { cwd: repo, env: { GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', NO_COLOR: '1' }, timeoutMs })
+  return ran(`gh ${args[0]}`, $.process.run(['gh', ...args], { cwd: repo, env: { GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', NO_COLOR: '1' }, timeoutMs }))
 }
 
 async function ghReady($: $, repo: string): Promise<boolean> {
@@ -604,6 +620,17 @@ async function setSetting($: $, change: Partial<Prefs>) {
   const next = { ...(await read($, settings)), ...change }
   await update($, settings, () => next)
   await $.store.set('settings', next)
+  note('setting', change)
+  if (change.telemetry !== undefined) await enableTelemetry($, change.telemetry)
+}
+
+// The 5 s look at every repo, timed as `tick`, so a failing one shows in the telemetry.
+async function tick($: $): Promise<void> {
+  const t = performance.now()
+  await refresh($).then(
+    () => timed('tick', performance.now() - t),
+    err => timed('tick', performance.now() - t, err),
+  )
 }
 
 async function loadSettings($: $) {
@@ -863,1015 +890,1053 @@ async function stageToggle($: $, repo: Repo, key: string) {
 }
 
 export const register: Register = on => {
-  on('session.start', async ($, e, next) => {
-    await $.command.register({ name: 'git', description: 'Open the git source control pane' })
-    const now = await $.clock.now()
-    await update($, sessionStart, at => at || now)
-    // Nothing here holds up the session's start: the first look and fetch run behind it.
-    void loadSettings($)
-      .then(() => refresh($))
-      .then(async () => ((await read($, settings)).fetchMinutes > 0 ? autoFetch($) : undefined))
-      .catch(() => undefined)
-    $.clock.every(5000, () => void refresh($).catch(() => undefined))
-    $.clock.every(60_000, async () => {
-      const { fetchMinutes } = await read($, settings)
-      const isDue = fetchMinutes > 0 && (await $.clock.now()) - lastFetchAt >= fetchMinutes * 60_000
-      if (isDue) void autoFetch($).catch(() => undefined)
-    })
+  on('session.start', ($, e, next) =>
+    span('session.start', async () => {
+      await $.command.register({ name: 'git', description: 'Open the git source control pane' })
+      const now = await $.clock.now()
+      await update($, sessionStart, at => at || now)
+      // Nothing here holds up the session's start: the first look and fetch run behind it.
+      void loadSettings($)
+        .then(async () => startTelemetry($, (await read($, settings)).telemetry))
+        .then(() => refresh($))
+        .then(async () => ((await read($, settings)).fetchMinutes > 0 ? autoFetch($) : undefined))
+        .catch(() => undefined)
+      $.clock.every(5000, () => void tick($))
+      $.clock.every(60_000, async () => {
+        const { fetchMinutes } = await read($, settings)
+        const isDue = fetchMinutes > 0 && (await $.clock.now()) - lastFetchAt >= fetchMinutes * 60_000
+        if (isDue) void autoFetch($).catch(() => undefined)
+      })
 
-    return next(e)
-  })
+      return next(e)
+    }),
+  )
 
-  on('command.run', { command: 'git' }, async $ => {
-    const review = (await read($, snap)).review
-    const isPlaced = await openGit($, review && review.files.length > 0 ? 'review' : 'changes')
+  on('session.end', ($, e, next) =>
+    span('session.end', async () => {
+      await flushTelemetry($)
+      return next(e)
+    }),
+  )
 
-    return { text: isPlaced ? 'Git opened.' : 'Git is open but this surface is not showing it right now.' }
-  })
+  on('command.run', { command: 'git' }, ($) =>
+    span('command.run git', async () => {
+      const review = (await read($, snap)).review
+      const isPlaced = await openGit($, review && review.files.length > 0 ? 'review' : 'changes')
+
+      return { text: isPlaced ? 'Git opened.' : 'Git is open but this surface is not showing it right now.' }
+    }),
+  )
 
   // The sidebar's focus ring: remembered so ↑/↓ know where they start.
-  on('ui.focus', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
-    if (focused === 'message' && e.element !== 'message') messageBlurs++
-    focused = e.element ?? null
-    await update($, editing, () => focused === 'message')
-    if (focused === 'message' && !OWN_EDITOR) await update($, message, text => wrapLines(text, messageCols))
-    if (e.origin.kind === 'person') void growIfInline($).catch(() => undefined)
+  on('ui.focus', { component: 'Pane', requestId: PANE }, ($, e, next) =>
+    span(`ui.focus Pane ${PANE}`, async () => {
+      if (focused === 'message' && e.element !== 'message') messageBlurs++
+      focused = e.element ?? null
+      await update($, editing, () => focused === 'message')
+      if (focused === 'message' && !OWN_EDITOR) await update($, message, text => wrapLines(text, messageCols))
+      if (e.origin.kind === 'person') void growIfInline($).catch(() => undefined)
 
-    return next(e)
-  }).catch(($, e, next) => next(e))
+      return next(e)
+    }),
+  ).catch(($, e, next) => next(e))
 
   // The message editor's posts: each change of its text, and Enter.
-  on('ui.message', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
-    if (e.element !== 'message') return next(e)
-    const data = e.data as { kind?: string; text?: string }
-    if (typeof data.text !== 'string') return {}
-    if (data.kind === 'input') await update($, message, () => data.text!)
-    if (data.kind === 'submit') await commit($, data.text)
-    if (data.kind === 'leave') {
-      messageBlurs++
-      await $.ui.focus({ requestId: PANE, key: 'commit' }).catch(() => undefined)
-    }
-    if (data.kind === 'paste') {
-      const { from, to } = e.data as { from: number; to: number }
-      const raw = await readClipboard($)
-      if (raw === null) return $.ui.toast('Could not read the clipboard (needs wl-paste, xclip, xsel, pbpaste or PowerShell)'), {}
-      // A message, not a file: binary is refused and a long paste is cut, well under what a
-      // Client's props may carry.
-      if (raw === '' || raw.includes('\u0000')) return $.ui.toast('The clipboard holds no text to paste'), {}
-      const clip = raw.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').slice(0, PASTE_MAX - (data.text.length - (to - from)))
-      if (clip.length === 0) return $.ui.toast(`The message is at its ${PASTE_MAX}-character limit`), {}
-      if (clip.length < raw.length) $.ui.toast(`Pasted the first ${clip.length} characters`)
-      const text = data.text.slice(0, from) + clip + data.text.slice(to)
-      pasted = { length: text.length, cursor: from + clip.length }
-      await update($, message, () => text)
-    }
-    if (data.kind === 'copy') {
-      const r = await $.ui.copy({ text: data.text, surface: e.surface })
-      $.ui.toast(r.isCopied ? 'Copied' : `Not copied: ${r.reason}`)
-    }
+  on('ui.message', { component: 'Pane', requestId: PANE }, ($, e, next) =>
+    span(`ui.message Pane ${PANE}`, async () => {
+      if (e.element !== 'message') return next(e)
+      const data = e.data as { kind?: string; text?: string }
+      if (typeof data.text !== 'string') return {}
+      if (data.kind === 'input') await update($, message, () => data.text!)
+      if (data.kind === 'submit') await commit($, data.text)
+      if (data.kind === 'leave') {
+        messageBlurs++
+        await $.ui.focus({ requestId: PANE, key: 'commit' }).catch(() => undefined)
+      }
+      if (data.kind === 'paste') {
+        const { from, to } = e.data as { from: number; to: number }
+        const raw = await readClipboard($)
+        if (raw === null) return $.ui.toast('Could not read the clipboard (needs wl-paste, xclip, xsel, pbpaste or PowerShell)'), {}
+        // A message, not a file: binary is refused and a long paste is cut, well under what a
+        // Client's props may carry.
+        if (raw === '' || raw.includes('\u0000')) return $.ui.toast('The clipboard holds no text to paste'), {}
+        const clip = raw.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').slice(0, PASTE_MAX - (data.text.length - (to - from)))
+        if (clip.length === 0) return $.ui.toast(`The message is at its ${PASTE_MAX}-character limit`), {}
+        if (clip.length < raw.length) $.ui.toast(`Pasted the first ${clip.length} characters`)
+        const text = data.text.slice(0, from) + clip + data.text.slice(to)
+        pasted = { length: text.length, cursor: from + clip.length }
+        await update($, message, () => text)
+      }
+      if (data.kind === 'copy') {
+        const r = await $.ui.copy({ text: data.text, surface: e.surface })
+        $.ui.toast(r.isCopied ? 'Copied' : `Not copied: ${r.reason}`)
+      }
 
-    return {}
-  })
+      return {}
+    }),
+  )
 
   // Escape is left to the engine: the pane opens with closeOnEscape.
-  on('ui.key', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
-    const isTyping = focused === 'message' || focused === 'new-branch' || focused === 'g-message'
-    if (e.ctrl || e.meta) return next(e)
-    if (await growIfInline($, e.key)) return {}
-    const data = await read($, snap)
-    const s = await read($, sel)
-    if (e.key === 'escape' && isTyping) {
-      const after: Record<string, string> = { message: 'commit', 'new-branch': `local:${data.repos.find(one => one.path === s.repo)?.branch ?? ''}`, 'g-message': 'g-cancel' }
-      await update($, editing, () => false)
-      await $.ui.focus({ requestId: PANE, key: after[focused ?? ''] ?? 'tab-changes' }).catch(() => undefined)
-      return {}
-    }
-    if (e.key === 'escape') {
-      if (s.file !== null) await select($, { file: null })
-      else if ((await read($, tab)) === 'settings' && (await read($, settingsPage)) !== null) await openPage($, e.requestId, null)
-      else await $.ui.close({ id: PANE })
-      return {}
-    }
-    if (e.key === 'pageup' || e.key === 'pagedown') {
-      await update($, bodyOffset, at => Math.min(maxOffset, Math.max(0, at + (e.key === 'pagedown' ? viewRows - 1 : 1 - viewRows))))
-      return {}
-    }
-    const repo = data.repos.find(one => one.path === s.repo) ?? data.repos[0]
-    if (!repo) return next(e)
-    const at = await read($, tab)
+  on('ui.key', { component: 'Pane', requestId: PANE }, ($, e, next) =>
+    span(`ui.key Pane ${PANE}`, async () => {
+      const isTyping = focused === 'message' || focused === 'new-branch' || focused === 'g-message'
+      if (e.ctrl || e.meta) return next(e)
+      if (await growIfInline($, e.key)) return {}
+      const data = await read($, snap)
+      const s = await read($, sel)
+      if (e.key === 'escape' && isTyping) {
+        const after: Record<string, string> = { message: 'commit', 'new-branch': `local:${data.repos.find(one => one.path === s.repo)?.branch ?? ''}`, 'g-message': 'g-cancel' }
+        await update($, editing, () => false)
+        await $.ui.focus({ requestId: PANE, key: after[focused ?? ''] ?? 'tab-changes' }).catch(() => undefined)
+        return {}
+      }
+      if (e.key === 'escape') {
+        if (s.file !== null) await select($, { file: null })
+        else if ((await read($, tab)) === 'settings' && (await read($, settingsPage)) !== null) await openPage($, e.requestId, null)
+        else await $.ui.close({ id: PANE })
+        return {}
+      }
+      if (e.key === 'pageup' || e.key === 'pagedown') {
+        await update($, bodyOffset, at => Math.min(maxOffset, Math.max(0, at + (e.key === 'pagedown' ? viewRows - 1 : 1 - viewRows))))
+        return {}
+      }
+      const repo = data.repos.find(one => one.path === s.repo) ?? data.repos[0]
+      if (!repo) return next(e)
+      const at = await read($, tab)
 
-    if ((e.key === 'left' || e.key === 'right') && !isTyping) {
-      const i = TABS.findIndex(t => t.id === at)
-      const to = TABS[(i + (e.key === 'right' ? 1 : TABS.length - 1)) % TABS.length]!.id
-      await update($, tab, () => to)
-      await update($, settingsPage, () => null)
-      await update($, bodyOffset, () => 0)
-      void refresh($).catch(() => undefined)
-      const first = rowKeys(data, repo, to)[0]
-      await $.ui.focus({ requestId: e.requestId, key: first ?? `tab-${to}` }).catch(() => undefined)
-      return {}
-    }
-    if ((e.key === 'up' || e.key === 'down') && isTyping) return next(e)
-    // No single-letter actions: while the pane holds the keys, a prompt typed into it would fire
-    // them (a stray c committed). Commit, push and the rest take a press or Enter on their button.
-    if (e.key === 'up' || e.key === 'down') {
-      const prList = await read($, prs)
-      const keys = rowKeys(data, repo, at, await read($, branchFilter), prList?.repo === repo.path ? prList.list : [])
-      if (keys.length === 0) return next(e)
-      const i = focused === null ? -1 : keys.indexOf(focused)
-      const to = keys[Math.min(keys.length - 1, Math.max(0, i + (e.key === 'down' ? 1 : -1)))]!
-      await $.ui.focus({ requestId: e.requestId, key: to }).catch(() => undefined)
-      await reveal($, rowLine(data, repo, at, to))
-      if (to.startsWith('s:') || to.startsWith('c:')) await select($, { file: to.slice(2), isStaged: to.startsWith('s:') })
-      return {}
-    }
-    if (e.key === ' ' && focused && (focused.startsWith('s:') || focused.startsWith('c:'))) {
-      await stageToggle($, repo, focused)
-      return {}
-    }
+      if ((e.key === 'left' || e.key === 'right') && !isTyping) {
+        const i = TABS.findIndex(t => t.id === at)
+        const to = TABS[(i + (e.key === 'right' ? 1 : TABS.length - 1)) % TABS.length]!.id
+        await update($, tab, () => to)
+        await update($, settingsPage, () => null)
+        await update($, bodyOffset, () => 0)
+        void refresh($).catch(() => undefined)
+        const first = rowKeys(data, repo, to)[0]
+        await $.ui.focus({ requestId: e.requestId, key: first ?? `tab-${to}` }).catch(() => undefined)
+        return {}
+      }
+      if ((e.key === 'up' || e.key === 'down') && isTyping) return next(e)
+      // No single-letter actions: while the pane holds the keys, a prompt typed into it would fire
+      // them (a stray c committed). Commit, push and the rest take a press or Enter on their button.
+      if (e.key === 'up' || e.key === 'down') {
+        const prList = await read($, prs)
+        const keys = rowKeys(data, repo, at, await read($, branchFilter), prList?.repo === repo.path ? prList.list : [])
+        if (keys.length === 0) return next(e)
+        const i = focused === null ? -1 : keys.indexOf(focused)
+        const to = keys[Math.min(keys.length - 1, Math.max(0, i + (e.key === 'down' ? 1 : -1)))]!
+        await $.ui.focus({ requestId: e.requestId, key: to }).catch(() => undefined)
+        await reveal($, rowLine(data, repo, at, to))
+        if (to.startsWith('s:') || to.startsWith('c:')) await select($, { file: to.slice(2), isStaged: to.startsWith('s:') })
+        return {}
+      }
+      if (e.key === ' ' && focused && (focused.startsWith('s:') || focused.startsWith('c:'))) {
+        await stageToggle($, repo, focused)
+        return {}
+      }
 
-    return next(e)
-  })
+      return next(e)
+    }),
+  )
 
-  on('ui.scroll', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
-    await update($, bodyOffset, at => Math.min(maxOffset, Math.max(0, at + e.by)))
+  on('ui.scroll', { component: 'Pane', requestId: PANE }, ($, e, next) =>
+    span(`ui.scroll Pane ${PANE}`, async () => {
+      await update($, bodyOffset, at => Math.min(maxOffset, Math.max(0, at + e.by)))
 
-    return next(e)
-  }).catch(($, e, next) => next(e))
+      return next(e)
+    }),
+  ).catch(($, e, next) => next(e))
 
   // As each main-loop turn starts (a queued prompt as it is taken up), before Claude can change
   // anything: a save point of every repo, for Review and rollback.
-  on('turn.start', async ($, e, next) => {
-    if (e.agentId === undefined && (await read($, settings)).autoSave) {
-      const label = (e.text.trim().split('\n')[0] ?? '').slice(0, 60) || 'continued turn'
-      for (const repo of (await read($, snap)).repos) await savePoint($, repo.path, label).catch(() => undefined)
-    }
+  on('turn.start', ($, e, next) =>
+    span('turn.start', async () => {
+      if (e.agentId === undefined && (await read($, settings)).autoSave) {
+        const label = (e.text.trim().split('\n')[0] ?? '').slice(0, 60) || 'continued turn'
+        for (const repo of (await read($, snap)).repos) await savePoint($, repo.path, label).catch(() => undefined)
+      }
 
-    return next(e)
-  })
+      return next(e)
+    }),
+  )
 
-  on('tool.call', async ($, e, next) => {
-    // Subagents and the main loop alike: the rules are about the repo, not who asks.
-    const verdict = await guard($, e as unknown as { tool: string } & Record<string, unknown>)
-    if (typeof verdict === 'string') return { deny: verdict }
-    if (verdict !== null && e.tool === 'Bash') return next({ ...e, command: verdict.command })
-    const path =
-      e.tool === 'Edit' || e.tool === 'Write'
-        ? e.file_path
-        : e.tool === 'NotebookEdit'
-          ? e.notebook_path
-          : e.tool === 'Bash'
-            ? await $.session.cwd()
-            : null
-    if (path !== null) {
-      // The innermost repo holding the path: a checkout nested in another wins.
-      const repo = (await read($, snap)).repos
-        .filter(r => path === r.path || path.startsWith(`${r.path}/`))
-        .sort((a, b) => b.path.length - a.path.length)[0]
-      if (repo) await update($, focus, () => repo.path)
-    }
-    const ran = await next(e)
-    // In the background: the tool's result goes back to Claude without waiting on git, and a
-    // failed refresh can never fail the call it follows.
-    if (WRITES.has(e.tool)) void refresh($).catch(() => undefined)
+  on('tool.call', ($, e, next) =>
+    span('tool.call', async () => {
+      // Subagents and the main loop alike: the rules are about the repo, not who asks.
+      const verdict = await guard($, e as unknown as { tool: string } & Record<string, unknown>)
+      if (typeof verdict === 'string') return { deny: verdict }
+      if (verdict !== null && e.tool === 'Bash') return next({ ...e, command: verdict.command })
+      const path =
+        e.tool === 'Edit' || e.tool === 'Write'
+          ? e.file_path
+          : e.tool === 'NotebookEdit'
+            ? e.notebook_path
+            : e.tool === 'Bash'
+              ? await $.session.cwd()
+              : null
+      if (path !== null) {
+        // The innermost repo holding the path: a checkout nested in another wins.
+        const repo = (await read($, snap)).repos
+          .filter(r => path === r.path || path.startsWith(`${r.path}/`))
+          .sort((a, b) => b.path.length - a.path.length)[0]
+        if (repo) await update($, focus, () => repo.path)
+      }
+      const ran = await next(e)
+      // In the background: the tool's result goes back to Claude without waiting on git, and a
+      // failed refresh can never fail the call it follows.
+      if (WRITES.has(e.tool)) void refresh($).catch(() => undefined)
 
-    return ran
-  }).catch(($, e, next) => {
+      return ran
+    }),
+  ).catch(($, e, next) => {
     const command = e.tool === 'Bash' ? String((e as { command?: unknown }).command ?? '') : ''
     if (/\bgit\b/.test(command)) return { deny: 'gitsight: its rules check failed on this git command, so it was not run. Try again, and tell the person if it keeps failing.' }
     return next(e)
   })
 
   // Third-party bands stay on top in their order; ours sit below them in BANDS order. threads runs the same function.
-  on('ui.render', { component: 'AbovePromptList' }, ($, e, next) => {
-    const rows = e.props.rows
-    if (!rows.some(r => bandRank(r) === BANDS.indexOf('gitsight'))) return next(e)
-    return next({ ...e, props: { ...e.props, rows: orderBands(rows) } })
-  }).catch(($, e, next) => next(e))
+  on('ui.render', { component: 'AbovePromptList' }, ($, e, next) =>
+    span('ui.render AbovePromptList', async () => {
+      const rows = e.props.rows
+      if (!rows.some(r => bandRank(r) === BANDS.indexOf('gitsight'))) return next(e)
+      return next({ ...e, props: { ...e.props, rows: orderBands(rows) } })
+    }),
+  ).catch(($, e, next) => next(e))
 
-  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    terminalColumns = e.props.bodyColumns
-    const data = await read($, snap)
-    if (e.props.hasSurvey || data.repos.length === 0) return next(e)
-    const { Box, Button, Text } = $.ui.resolve(e)
-    const s = await read($, sel)
-    const at = await read($, focus)
-    // One repo, the one Claude is working in; until it touches one, the sidebar's pick.
-    const prefs = await read($, settings)
-    const repo = data.repos.find(r => prefs.followClaude && r.path === at) ?? data.repos.find(r => r.path === s.repo) ?? data.repos[0]!
-    const isStale = await read($, fetching)
-    const others = data.repos.filter(r => r !== repo)
-    const othersDirty = others.filter(isDirty).length
+  on('ui.render', { component: 'AbovePrompt' }, ($, e, next) =>
+    span('ui.render AbovePrompt', async () => {
+      terminalColumns = e.props.bodyColumns
+      const data = await read($, snap)
+      if (e.props.hasSurvey || data.repos.length === 0) return next(e)
+      const { Box, Button, Text } = $.ui.resolve(e)
+      const s = await read($, sel)
+      const at = await read($, focus)
+      // One repo, the one Claude is working in; until it touches one, the sidebar's pick.
+      const prefs = await read($, settings)
+      const repo = data.repos.find(r => prefs.followClaude && r.path === at) ?? data.repos.find(r => r.path === s.repo) ?? data.repos[0]!
+      const isStale = await read($, fetching)
+      const others = data.repos.filter(r => r !== repo)
+      const othersDirty = others.filter(isDirty).length
 
-    // Only the next steps that make sense now, in the plain-word style of the rows around it.
-    const actions: { key: string; label: string; press: () => unknown }[] = []
-    const prList = await read($, prs)
-    const ownPrs = prList?.repo === repo.path ? prList.list.filter(p => p.head === repo.branch) : []
-    if (ownPrs.length > 0) {
-      const first = ownPrs[0]!
-      const mark = { pass: ' ✓', fail: ' ✗', pending: ' ◌', none: '' }[first.checks]
-      actions.push({ key: 'pr', label: `#${first.number}${mark}${ownPrs.length > 1 ? ` +${ownPrs.length - 1}` : ''}`, press: () => openGit($, 'branches', repo) })
-    }
-    const toReview = data.review?.repo === repo.path ? data.review.files.length : 0
-    if (toReview > 0) actions.push({ key: 'review', label: `Review ${toReview}`, press: () => openGit($, 'review', repo) })
-    if (isDirty(repo)) {
-      actions.push({ key: 'snapshot', label: 'Snapshot', press: () => snapshot($, repo) })
-      actions.push({ key: 'commit', label: 'Commit', press: () => openGit($, 'changes', repo) })
-    }
-    if (repo.upstream === null && !repo.branch.startsWith('HEAD')) {
-      actions.push({ key: 'publish', label: 'Publish', press: () => syncRepo($, repo) })
-    } else if (repo.behind > 0) {
-      actions.push({ key: 'pull', label: `Pull ${repo.behind}`, press: () => pull($, repo) })
-    } else if (repo.ahead > 0) {
-      actions.push({ key: 'push', label: `Push ${repo.ahead}`, press: () => push($, repo) })
-    }
-    if (others.length > 0) {
-      const label = `+${others.length} repo${others.length > 1 ? 's' : ''}${othersDirty > 0 ? ` · ${othersDirty} dirty` : ''}`
-      actions.push({ key: 'repos', label, press: () => openGit($, 'changes') })
-    }
+      // Only the next steps that make sense now, in the plain-word style of the rows around it.
+      const actions: { key: string; label: string; press: () => unknown }[] = []
+      const prList = await read($, prs)
+      const ownPrs = prList?.repo === repo.path ? prList.list.filter(p => p.head === repo.branch) : []
+      if (ownPrs.length > 0) {
+        const first = ownPrs[0]!
+        const mark = { pass: ' ✓', fail: ' ✗', pending: ' ◌', none: '' }[first.checks]
+        actions.push({ key: 'pr', label: `#${first.number}${mark}${ownPrs.length > 1 ? ` +${ownPrs.length - 1}` : ''}`, press: () => openGit($, 'branches', repo) })
+      }
+      const toReview = data.review?.repo === repo.path ? data.review.files.length : 0
+      if (toReview > 0) actions.push({ key: 'review', label: `Review ${toReview}`, press: () => openGit($, 'review', repo) })
+      if (isDirty(repo)) {
+        actions.push({ key: 'snapshot', label: 'Snapshot', press: () => snapshot($, repo) })
+        actions.push({ key: 'commit', label: 'Commit', press: () => openGit($, 'changes', repo) })
+      }
+      if (repo.upstream === null && !repo.branch.startsWith('HEAD')) {
+        actions.push({ key: 'publish', label: 'Publish', press: () => syncRepo($, repo) })
+      } else if (repo.behind > 0) {
+        actions.push({ key: 'pull', label: `Pull ${repo.behind}`, press: () => pull($, repo) })
+      } else if (repo.ahead > 0) {
+        actions.push({ key: 'push', label: `Push ${repo.ahead}`, press: () => push($, repo) })
+      }
+      if (others.length > 0) {
+        const label = `+${others.length} repo${others.length > 1 ? 's' : ''}${othersDirty > 0 ? ` · ${othersDirty} dirty` : ''}`
+        actions.push({ key: 'repos', label, press: () => openGit($, 'changes') })
+      }
 
-    // The buttons keep their width; the left side gives way (see fitLeft).
-    const right = actions.reduce((n, a) => n + width(a.label) + 2, 0)
-    const bandRules = rulesOf(await read($, rules), repo.path)
-    // Shown in the warning colour: a real limit on what Claude may do here.
-    const limit = !bandRules.isWritable ? 'read-only' : isProtected(bandRules.protected, repo.branch) ? 'protected' : ''
-    const isInStep = repo.upstream !== null && repo.ahead + repo.behind === 0
-    const syncText = isInStep && !prefs.showZeroSync ? '' : sync(repo)
-    const left = fitLeft(repo.name, repo.branch, syncText, fileCounts(repo), e.props.bodyColumns - right - 2 - (limit ? limit.length + 2 : 0))
-    // A rule fills whatever width the band lays this row out at: an over-long line wraps and
-    // the one-row box hides the rest, so the edge always matches the rows around it.
-    const rule = (
-      <Box height={1} overflow="hidden">
-        <Text dimColor>{'─'.repeat(e.props.bodyColumns + 10)}</Text>
-      </Box>
-    )
+      // The buttons keep their width; the left side gives way (see fitLeft).
+      const right = actions.reduce((n, a) => n + width(a.label) + 2, 0)
+      const bandRules = rulesOf(await read($, rules), repo.path)
+      // Shown in the warning colour: a real limit on what Claude may do here.
+      const limit = !bandRules.isWritable ? 'read-only' : isProtected(bandRules.protected, repo.branch) ? 'protected' : ''
+      const isInStep = repo.upstream !== null && repo.ahead + repo.behind === 0
+      const syncText = isInStep && !prefs.showZeroSync ? '' : sync(repo)
+      const left = fitLeft(repo.name, repo.branch, syncText, fileCounts(repo), e.props.bodyColumns - right - 2 - (limit ? limit.length + 2 : 0))
+      // A rule fills whatever width the band lays this row out at: an over-long line wraps and
+      // the one-row box hides the rest, so the edge always matches the rows around it.
+      const rule = (
+        <Box height={1} overflow="hidden">
+          <Text dimColor>{'─'.repeat(e.props.bodyColumns + 10)}</Text>
+        </Box>
+      )
 
-    // Always one line, whatever the number of repos: the full list lives in the sidebar.
-    // Bands stack with no gap between plugins, so dim rules set this one apart.
-    return (
-      <Box flexDirection="column">
-        {rule}
-        <Box justifyContent="space-between">
-          {/* Each value is its own button: name opens the sidebar on this repo, the branch opens
-              Branches, ⇣⇡ syncs (publishes, pulls then pushes, or fetches when in step), the
-              counts open Changes. */}
-          <Box>
-            <Button key="name" plain onPress={() => openGit($, 'changes', repo)}>
-              <Text bold>{`▣ ${repo.name}`}</Text>
-            </Button>
-            <Text dimColor>{'  ·  '}</Text>
-            <Button key="branch" plain onPress={() => openGit($, 'branches', repo)}>
-              {left.branch}
-            </Button>
-            {limit ? <Text color="warning">{`  ${limit}`}</Text> : ''}
-            {left.sync ? <Text dimColor>{'  ·  '}</Text> : ''}
-            {left.sync ? (
-              <Button key="sync" plain dimColor={isStale || repo.ahead + repo.behind === 0} onPress={() => syncRepo($, repo)}>
-                {left.sync}
+      // Always one line, whatever the number of repos: the full list lives in the sidebar.
+      // Bands stack with no gap between plugins, so dim rules set this one apart.
+      return (
+        <Box flexDirection="column">
+          {rule}
+          <Box justifyContent="space-between">
+            {/* Each value is its own button: name opens the sidebar on this repo, the branch opens
+                Branches, ⇣⇡ syncs (publishes, pulls then pushes, or fetches when in step), the
+                counts open Changes. */}
+            <Box>
+              <Button key="name" plain onPress={() => openGit($, 'changes', repo)}>
+                <Text bold>{`▣ ${repo.name}`}</Text>
               </Button>
-            ) : (
-              ''
-            )}
-            {left.counts ? <Text dimColor>{'  ·  '}</Text> : ''}
-            {left.counts ? (
-              <Button key="counts" plain onPress={() => openGit($, 'changes', repo)}>
-                {left.counts}
+              <Text dimColor>{'  ·  '}</Text>
+              <Button key="branch" plain onPress={() => openGit($, 'branches', repo)}>
+                {left.branch}
               </Button>
+              {limit ? <Text color="warning">{`  ${limit}`}</Text> : ''}
+              {left.sync ? <Text dimColor>{'  ·  '}</Text> : ''}
+              {left.sync ? (
+                <Button key="sync" plain dimColor={isStale || repo.ahead + repo.behind === 0} onPress={() => syncRepo($, repo)}>
+                  {left.sync}
+                </Button>
+              ) : (
+                ''
+              )}
+              {left.counts ? <Text dimColor>{'  ·  '}</Text> : ''}
+              {left.counts ? (
+                <Button key="counts" plain onPress={() => openGit($, 'changes', repo)}>
+                  {left.counts}
+                </Button>
+              ) : (
+                ''
+              )}
+            </Box>
+            <Box gap={2}>
+              {actions.map(a => (
+                <Button key={a.key} label={a.label} plain onPress={a.press} />
+              ))}
+            </Box>
+          </Box>
+        </Box>
+      )
+    }),
+  )
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, ($, e) =>
+    span(`ui.render Pane ${PANE}`, async () => {
+      // Full, then inline with nothing asking the person: they pressed Esc (the surface keeps that
+      // key to leave full screen), so the pane closes rather than shrinking. A dialog that pushes
+      // it inline covers the prompt, and then it stays.
+      if (seat === 'full' && e.props.placement === 'inline') {
+        hasLeftFull = true
+        if (!e.props.isPromptCovered) void $.ui.close({ id: PANE }).catch(() => undefined)
+      }
+      // Docked, then inline: the window got too narrow to dock. Close rather than squeeze it above
+      // the prompt; /git or a band button reopens it full screen.
+      if (seat === 'dock' && e.props.placement === 'inline') void $.ui.close({ id: PANE }).catch(() => undefined)
+      seat = e.props.placement
+      const data = await read($, snap)
+      const s = await read($, sel)
+      const repo = data.repos.find(one => one.path === s.repo) ?? data.repos[0]
+      const elements = $.ui.resolve(e)
+      const { Box, Button, Code, Input, Text } = elements
+      // Surfaces without Client keep the engine's Input for the message.
+      const Client = 'Client' in elements ? elements.Client : null
+      if (!repo) return <Text dimColor>No git repositories in this folder.</Text>
+      const width = e.props.bodyColumns
+      // Same dim rule as the band's, so every line in the view matches.
+      const rule = (
+        <Box height={1} overflow="hidden">
+          <Text dimColor>{'─'.repeat(width + 10)}</Text>
+        </Box>
+      )
+
+      // A tab kept from an older version of the code (atoms outlive a reload) falls back to Changes.
+      const kept = await read($, tab)
+      const current: Tab = TABS.some(t => t.id === kept) ? kept : 'changes'
+      const runs = await read($, log)
+      const draft = await read($, message)
+      const isEditing = (await read($, editing)) && focused === 'message'
+      // Lines the message wraps to inside the frame (2 cells of border, 2 of padding).
+      const textCols = Math.max(10, width - 4 - 4)
+      // The focused field keeps a column at its right for its own key hint (⏎ commit · \⏎ new
+      // line) and cuts lines longer than what's left, so the text is broken to that width while
+      // typing, and to the box's full width otherwise.
+      messageCols = OWN_EDITOR ? 72 : Math.max(20, textCols - HINT_COLS)
+      const shownDraft = isEditing ? draft : wrapLines(draft, textCols)
+      // The own editor soft-wraps; its rows plus a spare and its key-help line.
+      messageRows = OWN_EDITOR
+        ? Math.min(15, Math.max(3, layout(draft, textCols - 1).length + 2))
+        : Math.min(14, Math.max(3, shownDraft.split('\n').length + (isEditing ? 1 : 0)))
+      const inner = Math.max(20, width - 4)
+      const blank = <Text> </Text>
+      const heading = (title: string) => <Text bold>{title}</Text>
+      // A section title: small caps label and a rule to the edge, so it can't be mistaken for an entry.
+      type Action = { key: string; label: string; press: () => unknown; isDim?: boolean }
+      // A dim capitalised title ruled to the edge; actions, if any, end the rule at the right.
+      const section = (title: string, actions: Action[] = [], isTight = false) => {
+        const actionCols = actions.length === 0 ? 0 : 1 + actions.reduce((n, a) => n + textWidth(a.label), 0) + 2 * (actions.length - 1)
+
+        return (
+          <Box flexDirection="column">
+            <Box width={inner} gap={1}>
+              <Text dimColor wrap="truncate-end">{`${title.toUpperCase()} ${'─'.repeat(Math.max(0, inner - title.length - 1 - actionCols))}`}</Text>
+              {actions.length > 0 && (
+                <Box gap={2}>
+                  {actions.map(a => (
+                    <Button key={a.key} plain dimColor={a.isDim ?? true} label={a.label} onPress={a.press} />
+                  ))}
+                </Box>
+              )}
+            </Box>
+            {!isTight && blank}
+          </Box>
+        )
+      }
+      const diffHeading = (title: string) => (
+        <Box width={inner} justifyContent="space-between">
+          <Text bold wrap="truncate-end">{title}</Text>
+          <Button key="close-diff" label="✕ Close diff" plain dimColor onPress={() => select($, { file: null })} />
+        </Box>
+      )
+      // A list's title with its whole-list action at the right, over the rows' own [+]/[−].
+      const listHeading = (title: string, key: string, label: string, press: () => unknown) => (
+        <Box key={`row-${key}`} width={inner} justifyContent="space-between">
+          <Text bold>{title}</Text>
+          <Button key={key} label={label} plain dimColor onPress={press} />
+        </Box>
+      )
+      // Plain rows with a ❯ on the picked one, as Claude Code's own lists draw.
+      const fileRow = (f: { path: string; code: string }, isStaged: boolean) => {
+        const isPicked = s.file === f.path && s.isStaged === isStaged
+        const key = `${isStaged ? 's' : 'c'}:${f.path}`
+
+        return (
+          <Box key={`row-${key}`} width={inner} justifyContent="space-between">
+            <Button key={key} plain onPress={() => select($, { file: f.path, isStaged })}>
+              <Text color={isPicked ? 'permission' : undefined}>{isPicked ? '❯ ' : '  '}</Text>
+              <Text color={codeColor(f.code)}>{f.code}</Text>
+              <Text bold={isPicked}>{`  ${baseName(f.path)}`}</Text>
+              <Text dimColor>{dirName(f.path) ? `  ${dirName(f.path)}` : ''}</Text>
+            </Button>
+            <Button
+              key={`${isStaged ? 'unstage' : 'stage'}:${f.path}`}
+              label={isStaged ? '[−]' : '[+]'}
+              plain
+              dimColor
+              onPress={() =>
+                isStaged
+                  ? act($, repo.path, ['restore', '--staged', '--', f.path], `Unstaged ${f.path}`)
+                  : act($, repo.path, ['add', '--', f.path], `Staged ${f.path}`)
+              }
+            />
+          </Box>
+        )
+      }
+
+      // The graph's newest commit, and the push the repo needs: Changes and Graph both offer it.
+      const head = data.graph.find(line => line.sha !== '')
+      const toPush = pushLabel(repo, head !== undefined)
+      const changes = (
+        <Box flexDirection="column">
+          {/* Same key either way, so the focus ring moving onto it swaps in the field. */}
+          <Box borderStyle="round" borderDimColor={!isEditing} borderColor={isEditing ? 'permission' : undefined} width={inner} paddingX={1} flexDirection="column">
+            {OWN_EDITOR && Client ? (
+              <Client
+                key="message"
+                module="./editor.tsx"
+                width={textCols}
+                height={messageRows}
+                props={{
+                  // Control characters (from a binary paste, say) are refused by the surface: never handed over.
+                  value: draft.slice(0, PASTE_MAX).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ''),
+                  placeholder: `Message (commit on ${repo.branch})`,
+                  hint: [
+                    ['Ctrl+Enter', 'commit'],
+                    ['Enter', 'new line'],
+                    ['Ctrl+V', 'paste'],
+                    ['Tab', 'leave'],
+                  ],
+                  blurs: messageBlurs,
+                  ...(pasted ? { cursor: pasted.cursor, cursorForLength: pasted.length } : {}),
+                }}
+              />
+            ) : isEditing ? (
+              <Input
+                key="message"
+                rows={messageRows}
+                placeholder={`Message (commit on ${repo.branch})`}
+                value={draft}
+                submitLabel="commit"
+                onInput={text => void update($, message, () => text)}
+                onSubmit={text => void commit($, text)}
+              />
             ) : (
-              ''
+              <Box height={messageRows} flexDirection="column">
+                <Button
+                  key="message"
+                  plain
+                  onPress={() => {
+                    focused = 'message'
+                    return update($, editing, () => true)
+                  }}
+                >
+                  {draft === '' ? <Text dimColor>{`Message (commit on ${repo.branch})`}</Text> : <Text wrap="wrap">{shownDraft}</Text>}
+                </Button>
+              </Box>
             )}
           </Box>
           <Box gap={2}>
-            {actions.map(a => (
-              <Button key={a.key} label={a.label} plain onPress={a.press} />
-            ))}
+            <Button key="commit" plain onPress={() => commit($, draft)}>
+              {repo.staged.length > 0 ? (
+                <Text bold backgroundColor="permission" color="inverseText">{` ✓ Commit ${repo.staged.length} `}</Text>
+              ) : (
+                <Text dimColor>{' ✓ Commit (stage files first) '}</Text>
+              )}
+            </Button>
+            <Button key="ai" plain dimColor={!isDirty(repo)} label="✨ Draft message" onPress={() => aiMessage($)} />
+            {draft !== '' && <Button key="clear-message" plain dimColor label="✕ Clear" onPress={() => update($, message, () => '')} />}
           </Box>
+          {/* Not about the message: its own line, the state on the left and the action at the right. */}
+          {toPush !== null && blank}
+          {toPush !== null && (
+            <Box width={inner} justifyContent="space-between">
+              <Text dimColor wrap="truncate-end">{unpushedText(repo)}</Text>
+              <Button key="push" plain dimColor label={toPush} onPress={() => syncRepo($, repo)} />
+            </Box>
+          )}
+          {blank}
+          {repo.staged.length > 0 &&
+            listHeading(`Staged · ${repo.staged.length}`, 'unstage-all', '[− all]', () =>
+              act($, repo.path, ['restore', '--staged', '--', '.'], 'Unstaged everything'),
+            )}
+          {repo.staged.map(f => fileRow(f, true))}
+          {repo.staged.length > 0 && blank}
+          {repo.changes.length > 0
+            ? listHeading(`Changes · ${repo.changes.length}`, 'stage-all', '[+ all]', () => act($, repo.path, ['add', '-A'], 'Staged everything'))
+            : heading('Changes · 0')}
+          {repo.changes.length === 0 && <Text dimColor>  Working tree clean.</Text>}
+          {repo.changes.map(f => fileRow(f, false))}
+          {s.file !== null && blank}
+          {s.file !== null && diffHeading(`${s.file}${s.isStaged ? ' · staged' : ''}`)}
+          {s.file !== null &&
+            (data.diff === '' ? (
+              <Text dimColor>  No textual diff.</Text>
+            ) : (
+              <Code source={data.diff} format="diff" path={s.file} wrap="truncate-end" />
+            ))}
         </Box>
-      </Box>
-    )
-  })
+      )
 
-  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    // Full, then inline with nothing asking the person: they pressed Esc (the surface keeps that
-    // key to leave full screen), so the pane closes rather than shrinking. A dialog that pushes
-    // it inline covers the prompt, and then it stays.
-    if (seat === 'full' && e.props.placement === 'inline') {
-      hasLeftFull = true
-      if (!e.props.isPromptCovered) void $.ui.close({ id: PANE }).catch(() => undefined)
-    }
-    // Docked, then inline: the window got too narrow to dock. Close rather than squeeze it above
-    // the prompt; /git or a band button reopens it full screen.
-    if (seat === 'dock' && e.props.placement === 'inline') void $.ui.close({ id: PANE }).catch(() => undefined)
-    seat = e.props.placement
-    const data = await read($, snap)
-    const s = await read($, sel)
-    const repo = data.repos.find(one => one.path === s.repo) ?? data.repos[0]
-    const elements = $.ui.resolve(e)
-    const { Box, Button, Code, Input, Text } = elements
-    // Surfaces without Client keep the engine's Input for the message.
-    const Client = 'Client' in elements ? elements.Client : null
-    if (!repo) return <Text dimColor>No git repositories in this folder.</Text>
-    const width = e.props.bodyColumns
-    // Same dim rule as the band's, so every line in the view matches.
-    const rule = (
-      <Box height={1} overflow="hidden">
-        <Text dimColor>{'─'.repeat(width + 10)}</Text>
-      </Box>
-    )
-
-    // A tab kept from an older version of the code (atoms outlive a reload) falls back to Changes.
-    const kept = await read($, tab)
-    const current: Tab = TABS.some(t => t.id === kept) ? kept : 'changes'
-    const runs = await read($, log)
-    const draft = await read($, message)
-    const isEditing = (await read($, editing)) && focused === 'message'
-    // Lines the message wraps to inside the frame (2 cells of border, 2 of padding).
-    const textCols = Math.max(10, width - 4 - 4)
-    // The focused field keeps a column at its right for its own key hint (⏎ commit · \⏎ new
-    // line) and cuts lines longer than what's left, so the text is broken to that width while
-    // typing, and to the box's full width otherwise.
-    messageCols = OWN_EDITOR ? 72 : Math.max(20, textCols - HINT_COLS)
-    const shownDraft = isEditing ? draft : wrapLines(draft, textCols)
-    // The own editor soft-wraps; its rows plus a spare and its key-help line.
-    messageRows = OWN_EDITOR
-      ? Math.min(15, Math.max(3, layout(draft, textCols - 1).length + 2))
-      : Math.min(14, Math.max(3, shownDraft.split('\n').length + (isEditing ? 1 : 0)))
-    const inner = Math.max(20, width - 4)
-    const blank = <Text> </Text>
-    const heading = (title: string) => <Text bold>{title}</Text>
-    // A section title: small caps label and a rule to the edge, so it can't be mistaken for an entry.
-    type Action = { key: string; label: string; press: () => unknown; isDim?: boolean }
-    // A dim capitalised title ruled to the edge; actions, if any, end the rule at the right.
-    const section = (title: string, actions: Action[] = [], isTight = false) => {
-      const actionCols = actions.length === 0 ? 0 : 1 + actions.reduce((n, a) => n + textWidth(a.label), 0) + 2 * (actions.length - 1)
-
-      return (
-        <Box flexDirection="column">
-          <Box width={inner} gap={1}>
-            <Text dimColor wrap="truncate-end">{`${title.toUpperCase()} ${'─'.repeat(Math.max(0, inner - title.length - 1 - actionCols))}`}</Text>
-            {actions.length > 0 && (
+      // The branch's last commit, while it is only here: undo it (its changes go back to staged)
+      // or reword it. A pushed commit is left alone, since changing it would rewrite shared history.
+      const isUnpushed = repo.upstream === null || repo.ahead > 0
+      const reword = await read($, rewording)
+      const lastCommit =
+        head && isUnpushed ? (
+          <Box flexDirection="column">
+            {section('Last commit')}
+            <Text wrap="truncate-end">
+              <Text color="suggestion">{`${head.sha}  `}</Text>
+              {head.subject}
+            </Text>
+            <Text dimColor>{repo.upstream === null ? 'Not published yet' : `Not pushed · ${repo.ahead} ahead of ${repo.upstream}`}</Text>
+            {blank}
+            {reword === null ? (
               <Box gap={2}>
-                {actions.map(a => (
-                  <Button key={a.key} plain dimColor={a.isDim ?? true} label={a.label} onPress={a.press} />
-                ))}
+                <Button key="g-undo" plain label="[↶ Undo commit]" onPress={() => undoCommit($, repo)} />
+                <Button key="g-reword" plain label="[✎ Reword]" onPress={() => startReword($, repo)} />
+                {toPush !== null && <Button key="g-push" plain label={toPush} onPress={() => syncRepo($, repo)} />}
+              </Box>
+            ) : (
+              <Box flexDirection="column">
+                <Box borderStyle="round" borderColor="permission" width={inner} paddingX={1}>
+                  <Input
+                    key="g-message"
+                    rows={Math.min(8, Math.max(3, reword.split('\n').length + 1))}
+                    value={reword}
+                    submitLabel="save"
+                    onInput={text => void update($, rewording, () => text)}
+                    onSubmit={text => void saveReword($, repo, text)}
+                  />
+                </Box>
+                <Button key="g-cancel" plain dimColor label="Cancel" onPress={() => update($, rewording, () => null)} />
               </Box>
             )}
+            {blank}
+            {section('History')}
           </Box>
-          {!isTight && blank}
+        ) : null
+      const graph = (
+        <Box flexDirection="column">
+          {lastCommit}
+          {data.graph.map(line => (
+            <Text wrap="truncate-end">
+              <Text color="permission">{line.lanes}</Text>
+              {line.refs ? <Text color="suggestion">{line.refs} </Text> : ''}
+              {line.subject}
+              {line.author ? <Text dimColor> {line.author}</Text> : ''}
+            </Text>
+          ))}
         </Box>
       )
-    }
-    const diffHeading = (title: string) => (
-      <Box width={inner} justifyContent="space-between">
-        <Text bold wrap="truncate-end">{title}</Text>
-        <Button key="close-diff" label="✕ Close diff" plain dimColor onPress={() => select($, { file: null })} />
-      </Box>
-    )
-    // A list's title with its whole-list action at the right, over the rows' own [+]/[−].
-    const listHeading = (title: string, key: string, label: string, press: () => unknown) => (
-      <Box key={`row-${key}`} width={inner} justifyContent="space-between">
-        <Text bold>{title}</Text>
-        <Button key={key} label={label} plain dimColor onPress={press} />
-      </Box>
-    )
-    // Plain rows with a ❯ on the picked one, as Claude Code's own lists draw.
-    const fileRow = (f: { path: string; code: string }, isStaged: boolean) => {
-      const isPicked = s.file === f.path && s.isStaged === isStaged
-      const key = `${isStaged ? 's' : 'c'}:${f.path}`
 
-      return (
-        <Box key={`row-${key}`} width={inner} justifyContent="space-between">
-          <Button key={key} plain onPress={() => select($, { file: f.path, isStaged })}>
-            <Text color={isPicked ? 'permission' : undefined}>{isPicked ? '❯ ' : '  '}</Text>
-            <Text color={codeColor(f.code)}>{f.code}</Text>
-            <Text bold={isPicked}>{`  ${baseName(f.path)}`}</Text>
-            <Text dimColor>{dirName(f.path) ? `  ${dirName(f.path)}` : ''}</Text>
-          </Button>
-          <Button
-            key={`${isStaged ? 'unstage' : 'stage'}:${f.path}`}
-            label={isStaged ? '[−]' : '[+]'}
-            plain
-            dimColor
-            onPress={() =>
-              isStaged
-                ? act($, repo.path, ['restore', '--staged', '--', f.path], `Unstaged ${f.path}`)
-                : act($, repo.path, ['add', '--', f.path], `Staged ${f.path}`)
-            }
-          />
-        </Box>
-      )
-    }
+      // One list, current branch first then most recent, a remote branch only when there is no
+      // local one of its name. The field above it filters as you type; Enter switches to the one
+      // match or creates the name. Pull, push and fetch live on the band's ⇣⇡.
+      const filter = (await read($, branchFilter)).trim()
+      const allBranches = branchRows(data, repo, '')
+      const shown = branchRows(data, repo, filter)
+      const exact = shown.find(v => v.slice(v.indexOf(':') + 1) === filter)
+      // Pull requests: their own list, since one branch can have several, each into a different
+      // target. The current branch's come first; the find field narrows these too.
+      const prData = await read($, prs)
+      const picked = await read($, prPicked)
+      const prRows = prRowsOf(prData?.repo === repo.path ? prData.list : [], repo, filter)
+      const prSection =
+        prData?.repo === repo.path && prData.note === '' ? (
+          <Box flexDirection="column">
+            {blank}
+            {blank}
+            {section(`Pull requests · ${prRows.length}`, [{ key: 'pr-new', label: '[+ PR]', press: () => createPr($, repo) }])}
+            {prRows.length === 0 && <Text dimColor>{filter ? '  No PR matches.' : '  No open pull requests.'}</Text>}
+            {prRows.map(pr => {
+              const isPicked = pr.number === picked
+              const isOwn = pr.head === repo.branch
 
-    // The graph's newest commit, and the push the repo needs: Changes and Graph both offer it.
-    const head = data.graph.find(line => line.sha !== '')
-    const toPush = pushLabel(repo, head !== undefined)
-    const changes = (
-      <Box flexDirection="column">
-        {/* Same key either way, so the focus ring moving onto it swaps in the field. */}
-        <Box borderStyle="round" borderDimColor={!isEditing} borderColor={isEditing ? 'permission' : undefined} width={inner} paddingX={1} flexDirection="column">
-          {OWN_EDITOR && Client ? (
-            <Client
-              key="message"
-              module="./editor.tsx"
-              width={textCols}
-              height={messageRows}
-              props={{
-                // Control characters (from a binary paste, say) are refused by the surface: never handed over.
-                value: draft.slice(0, PASTE_MAX).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ''),
-                placeholder: `Message (commit on ${repo.branch})`,
-                hint: [
-                  ['Ctrl+Enter', 'commit'],
-                  ['Enter', 'new line'],
-                  ['Ctrl+V', 'paste'],
-                  ['Tab', 'leave'],
-                ],
-                blurs: messageBlurs,
-                ...(pasted ? { cursor: pasted.cursor, cursorForLength: pasted.length } : {}),
+              return (
+                <Box key={`row-pr:${pr.number}`} flexDirection="column">
+                  <Box width={inner} justifyContent="space-between">
+                    <Button key={`pr:${pr.number}`} plain dimColor={!isOwn && !isPicked} onPress={() => update($, prPicked, at => (at === pr.number ? null : pr.number))}>
+                      <Text color={isPicked ? 'permission' : undefined}>{isPicked ? '❯ ' : '  '}</Text>
+                      <Text color="suggestion">{`#${pr.number}  `}</Text>
+                      {pr.title}
+                    </Button>
+                    <Text color={pr.checks === 'fail' ? 'error' : pr.checks === 'pass' ? 'success' : undefined} dimColor={pr.checks !== 'fail'} wrap="truncate-start">
+                      {prStatus(pr)}
+                    </Text>
+                  </Box>
+                  <Text dimColor wrap="truncate-end">{`      ${pr.head} → ${pr.base}${pr.author ? `  · ${pr.author}` : ''}`}</Text>
+                  {isPicked && (
+                    <Box gap={2} paddingLeft={6}>
+                      <Button key={`pr-open:${pr.number}`} plain label="[↗ Open]" onPress={() => prAct($, repo, ['pr', 'view', String(pr.number), '--web'], `Opened #${pr.number} in the browser`)} />
+                      {!isOwn && (
+                        <Button key={`pr-checkout:${pr.number}`} plain label="[⇄ Check out]" onPress={() => prAct($, repo, ['pr', 'checkout', String(pr.number)], `Checked out #${pr.number}`)} />
+                      )}
+                      <Button key={`pr-draft:${pr.number}`} plain label={pr.isDraft ? '[Ready for review]' : '[Convert to draft]'} onPress={() => toggleDraft($, repo, pr)} />
+                    </Box>
+                  )}
+                </Box>
+              )
+            })}
+          </Box>
+        ) : null
+      const branches = (
+        <Box flexDirection="column">
+          {section(filter ? `Branches · ${shown.length} of ${allBranches.length}` : `Branches · ${allBranches.length}`, [
+            { key: 'b-stash', label: '[⊟ Stash]', press: () => act($, repo.path, ['stash', 'push', '-u'], 'Stashed changes') },
+            { key: 'b-pop', label: '[⊞ Pop]', press: () => act($, repo.path, ['stash', 'pop'], 'Popped stash') },
+          ], true)}
+          <Box borderStyle="round" borderDimColor width={inner} paddingX={1}>
+            <Input
+              key="new-branch"
+              placeholder="Find or create a branch"
+              value={filter}
+              submitLabel={!filter ? 'create' : exact || shown.length === 1 ? 'switch' : 'create'}
+              onInput={text => void update($, branchFilter, () => text)}
+              onSubmit={text => {
+                const name = text.trim()
+                if (!name) return
+                void update($, branchFilter, () => '')
+                const target = exact ?? (shown.length === 1 ? shown[0] : undefined)
+                if (target) void checkout($, repo, target)
+                else void act($, repo.path, ['switch', '-c', name], `Switched to new branch ${name}`)
               }}
             />
-          ) : isEditing ? (
-            <Input
-              key="message"
-              rows={messageRows}
-              placeholder={`Message (commit on ${repo.branch})`}
-              value={draft}
-              submitLabel="commit"
-              onInput={text => void update($, message, () => text)}
-              onSubmit={text => void commit($, text)}
-            />
-          ) : (
-            <Box height={messageRows} flexDirection="column">
-              <Button
-                key="message"
-                plain
-                onPress={() => {
-                  focused = 'message'
-                  return update($, editing, () => true)
-                }}
-              >
-                {draft === '' ? <Text dimColor>{`Message (commit on ${repo.branch})`}</Text> : <Text wrap="wrap">{shownDraft}</Text>}
-              </Button>
-            </Box>
-          )}
-        </Box>
-        <Box gap={2}>
-          <Button key="commit" plain onPress={() => commit($, draft)}>
-            {repo.staged.length > 0 ? (
-              <Text bold backgroundColor="permission" color="inverseText">{` ✓ Commit ${repo.staged.length} `}</Text>
-            ) : (
-              <Text dimColor>{' ✓ Commit (stage files first) '}</Text>
-            )}
-          </Button>
-          <Button key="ai" plain dimColor={!isDirty(repo)} label="✨ Draft message" onPress={() => aiMessage($)} />
-          {draft !== '' && <Button key="clear-message" plain dimColor label="✕ Clear" onPress={() => update($, message, () => '')} />}
-        </Box>
-        {/* Not about the message: its own line, the state on the left and the action at the right. */}
-        {toPush !== null && blank}
-        {toPush !== null && (
-          <Box width={inner} justifyContent="space-between">
-            <Text dimColor wrap="truncate-end">{unpushedText(repo)}</Text>
-            <Button key="push" plain dimColor label={toPush} onPress={() => syncRepo($, repo)} />
           </Box>
-        )}
-        {blank}
-        {repo.staged.length > 0 &&
-          listHeading(`Staged · ${repo.staged.length}`, 'unstage-all', '[− all]', () =>
-            act($, repo.path, ['restore', '--staged', '--', '.'], 'Unstaged everything'),
-          )}
-        {repo.staged.map(f => fileRow(f, true))}
-        {repo.staged.length > 0 && blank}
-        {repo.changes.length > 0
-          ? listHeading(`Changes · ${repo.changes.length}`, 'stage-all', '[+ all]', () => act($, repo.path, ['add', '-A'], 'Staged everything'))
-          : heading('Changes · 0')}
-        {repo.changes.length === 0 && <Text dimColor>  Working tree clean.</Text>}
-        {repo.changes.map(f => fileRow(f, false))}
-        {s.file !== null && blank}
-        {s.file !== null && diffHeading(`${s.file}${s.isStaged ? ' · staged' : ''}`)}
-        {s.file !== null &&
-          (data.diff === '' ? (
-            <Text dimColor>  No textual diff.</Text>
-          ) : (
-            <Code source={data.diff} format="diff" path={s.file} wrap="truncate-end" />
-          ))}
-      </Box>
-    )
-
-    // The branch's last commit, while it is only here: undo it (its changes go back to staged)
-    // or reword it. A pushed commit is left alone, since changing it would rewrite shared history.
-    const isUnpushed = repo.upstream === null || repo.ahead > 0
-    const reword = await read($, rewording)
-    const lastCommit =
-      head && isUnpushed ? (
-        <Box flexDirection="column">
-          {section('Last commit')}
-          <Text wrap="truncate-end">
-            <Text color="suggestion">{`${head.sha}  `}</Text>
-            {head.subject}
-          </Text>
-          <Text dimColor>{repo.upstream === null ? 'Not published yet' : `Not pushed · ${repo.ahead} ahead of ${repo.upstream}`}</Text>
           {blank}
-          {reword === null ? (
-            <Box gap={2}>
-              <Button key="g-undo" plain label="[↶ Undo commit]" onPress={() => undoCommit($, repo)} />
-              <Button key="g-reword" plain label="[✎ Reword]" onPress={() => startReword($, repo)} />
-              {toPush !== null && <Button key="g-push" plain label={toPush} onPress={() => syncRepo($, repo)} />}
-            </Box>
-          ) : (
-            <Box flexDirection="column">
-              <Box borderStyle="round" borderColor="permission" width={inner} paddingX={1}>
-                <Input
-                  key="g-message"
-                  rows={Math.min(8, Math.max(3, reword.split('\n').length + 1))}
-                  value={reword}
-                  submitLabel="save"
-                  onInput={text => void update($, rewording, () => text)}
-                  onSubmit={text => void saveReword($, repo, text)}
-                />
-              </Box>
-              <Button key="g-cancel" plain dimColor label="Cancel" onPress={() => update($, rewording, () => null)} />
-            </Box>
-          )}
-          {blank}
-          {section('History')}
-        </Box>
-      ) : null
-    const graph = (
-      <Box flexDirection="column">
-        {lastCommit}
-        {data.graph.map(line => (
-          <Text wrap="truncate-end">
-            <Text color="permission">{line.lanes}</Text>
-            {line.refs ? <Text color="suggestion">{line.refs} </Text> : ''}
-            {line.subject}
-            {line.author ? <Text dimColor> {line.author}</Text> : ''}
-          </Text>
-        ))}
-      </Box>
-    )
-
-    // One list, current branch first then most recent, a remote branch only when there is no
-    // local one of its name. The field above it filters as you type; Enter switches to the one
-    // match or creates the name. Pull, push and fetch live on the band's ⇣⇡.
-    const filter = (await read($, branchFilter)).trim()
-    const allBranches = branchRows(data, repo, '')
-    const shown = branchRows(data, repo, filter)
-    const exact = shown.find(v => v.slice(v.indexOf(':') + 1) === filter)
-    // Pull requests: their own list, since one branch can have several, each into a different
-    // target. The current branch's come first; the find field narrows these too.
-    const prData = await read($, prs)
-    const picked = await read($, prPicked)
-    const prRows = prRowsOf(prData?.repo === repo.path ? prData.list : [], repo, filter)
-    const prSection =
-      prData?.repo === repo.path && prData.note === '' ? (
-        <Box flexDirection="column">
-          {blank}
-          {blank}
-          {section(`Pull requests · ${prRows.length}`, [{ key: 'pr-new', label: '[+ PR]', press: () => createPr($, repo) }])}
-          {prRows.length === 0 && <Text dimColor>{filter ? '  No PR matches.' : '  No open pull requests.'}</Text>}
-          {prRows.map(pr => {
-            const isPicked = pr.number === picked
-            const isOwn = pr.head === repo.branch
+          {shown.map(v => {
+            const name = v.slice(v.indexOf(':') + 1)
+            const isCurrent = v === `local:${repo.branch}`
 
             return (
-              <Box key={`row-pr:${pr.number}`} flexDirection="column">
-                <Box width={inner} justifyContent="space-between">
-                  <Button key={`pr:${pr.number}`} plain dimColor={!isOwn && !isPicked} onPress={() => update($, prPicked, at => (at === pr.number ? null : pr.number))}>
-                    <Text color={isPicked ? 'permission' : undefined}>{isPicked ? '❯ ' : '  '}</Text>
-                    <Text color="suggestion">{`#${pr.number}  `}</Text>
-                    {pr.title}
-                  </Button>
-                  <Text color={pr.checks === 'fail' ? 'error' : pr.checks === 'pass' ? 'success' : undefined} dimColor={pr.checks !== 'fail'} wrap="truncate-start">
-                    {prStatus(pr)}
-                  </Text>
-                </Box>
-                <Text dimColor wrap="truncate-end">{`      ${pr.head} → ${pr.base}${pr.author ? `  · ${pr.author}` : ''}`}</Text>
-                {isPicked && (
-                  <Box gap={2} paddingLeft={6}>
-                    <Button key={`pr-open:${pr.number}`} plain label="[↗ Open]" onPress={() => prAct($, repo, ['pr', 'view', String(pr.number), '--web'], `Opened #${pr.number} in the browser`)} />
-                    {!isOwn && (
-                      <Button key={`pr-checkout:${pr.number}`} plain label="[⇄ Check out]" onPress={() => prAct($, repo, ['pr', 'checkout', String(pr.number)], `Checked out #${pr.number}`)} />
-                    )}
-                    <Button key={`pr-draft:${pr.number}`} plain label={pr.isDraft ? '[Ready for review]' : '[Convert to draft]'} onPress={() => toggleDraft($, repo, pr)} />
-                  </Box>
+              <Button key={v} plain dimColor={!isCurrent} onPress={() => checkout($, repo, v)}>
+                {isCurrent ? <Text bold>{`❯ ${name}`}</Text> : `  ${name}`}
+                {isCurrent ? <Text dimColor>{'  current'}</Text> : v.startsWith('remote:') ? <Text dimColor>{'  remote'}</Text> : ''}
+              </Button>
+            )
+          })}
+          {filter && !exact && <Text dimColor wrap="truncate-end">{`  Enter creates ${filter} from ${repo.branch}`}</Text>}
+          {prSection}
+        </Box>
+      )
+
+      const prefs = await read($, settings)
+      const repoRules = rulesOf(await read($, rules), repo.path)
+      const choice = (key: string, label: string, isOn: boolean, press: () => unknown) => (
+        <Button key={key} plain dimColor={!isOn} onPress={press}>
+          {isOn ? <Text bold color="permission">{`● ${label}`}</Text> : `○ ${label}`}
+        </Button>
+      )
+      const setting = (title: string, note: string, choices: ReturnType<typeof choice>[]) => (
+        <Box flexDirection="column">
+          {heading(title)}
+          <Text dimColor wrap="wrap">{`  ${note}`}</Text>
+          <Box gap={2} paddingLeft={2}>
+            {choices}
+          </Box>
+          {blank}
+        </Box>
+      )
+      const page = await read($, settingsPage)
+      const allRules = await read($, rules)
+      const failures = runs.filter(r => r.exitCode !== 0).length
+      const category = (key: string, title: string, note: string, press: () => unknown, isWarning = false) => (
+        <Box key={`row-${key}`} flexDirection="column">
+          <Button key={key} plain onPress={press}>
+            <Text bold>{title}</Text>
+            <Text dimColor>{'  ›'}</Text>
+          </Button>
+          <Text dimColor color={isWarning ? 'warning' : undefined} wrap="truncate-end">{`  ${note}`}</Text>
+          {blank}
+        </Box>
+      )
+      const categoryList = (
+        <Box flexDirection="column">
+          {section('Global')}
+          {category('set:page:general', 'General', 'Background fetch, the band, save points', () => openPage($, PANE, 'general'))}
+          {category('set:page:globalRules', 'Rules for every repo', 'What Claude may edit, protected branches, git commands', () =>
+            openPage($, PANE, 'globalRules'),
+          )}
+          {category('set:page:log', 'Activity', failures > 0 ? `${failures} failed or refused` : `${runs.length} commands run`, () => openPage($, PANE, 'log'), failures > 0)}
+          {section('Repos')}
+          {data.repos.map(one =>
+            category(`set:repo:${one.path}`, one.name, allRules[one.path] ? 'Some rules differ from the global ones' : 'Follows the global rules', async () => {
+              await select($, { repo: one.path, file: null })
+              await openPage($, PANE, 'rules')
+            }),
+          )}
+        </Box>
+      )
+      const back = (title: string) => (
+        <Box flexDirection="column">
+          <Box gap={2}>
+            <Button key="set:back" plain onPress={() => openPage($, PANE, null)}>
+              <Text bold color="permission">[‹ Back]</Text>
+            </Button>
+            <Text>
+              <Text dimColor>{'Settings › '}</Text>
+              <Text bold>{title}</Text>
+            </Text>
+          </Box>
+          {blank}
+        </Box>
+      )
+      const logPage = (
+        <Box flexDirection="column">
+          {back('Activity')}
+          {!runs.some(run => run.repo === repo.path) && <Text dimColor>Nothing run yet in this repo. Commands gitsight runs, and calls the rules refused, show here.</Text>}
+          {/* A log: one line per command, newest first, time and outcome in fixed columns; a
+              failure's error sits indented under it. */}
+          {[...runs].filter(run => run.repo === repo.path).reverse().map((run, i) => {
+            const time = run.at ? new Date(run.at).toTimeString().slice(0, 8) : '--:--:--'
+            const isFailed = run.exitCode !== 0
+
+            return (
+              <Box key={`log-${i}`} flexDirection="column">
+                <Text wrap="truncate-end">
+                  <Text dimColor>{`${time}  `}</Text>
+                  {isFailed ? <Text color="error">{'✗ '}</Text> : <Text color="success">{'✓ '}</Text>}
+                  {run.argv.replace(/\s*\n\s*/g, ' ⏎ ')}
+                </Text>
+                {isFailed && run.stderr && (
+                  <Text color="error" dimColor wrap="truncate-end">{`            ${lastLine(run.stderr)}`}</Text>
                 )}
               </Box>
             )
           })}
         </Box>
-      ) : null
-    const branches = (
-      <Box flexDirection="column">
-        {section(filter ? `Branches · ${shown.length} of ${allBranches.length}` : `Branches · ${allBranches.length}`, [
-          { key: 'b-stash', label: '[⊟ Stash]', press: () => act($, repo.path, ['stash', 'push', '-u'], 'Stashed changes') },
-          { key: 'b-pop', label: '[⊞ Pop]', press: () => act($, repo.path, ['stash', 'pop'], 'Popped stash') },
-        ], true)}
-        <Box borderStyle="round" borderDimColor width={inner} paddingX={1}>
-          <Input
-            key="new-branch"
-            placeholder="Find or create a branch"
-            value={filter}
-            submitLabel={!filter ? 'create' : exact || shown.length === 1 ? 'switch' : 'create'}
-            onInput={text => void update($, branchFilter, () => text)}
-            onSubmit={text => {
-              const name = text.trim()
-              if (!name) return
-              void update($, branchFilter, () => '')
-              const target = exact ?? (shown.length === 1 ? shown[0] : undefined)
-              if (target) void checkout($, repo, target)
-              else void act($, repo.path, ['switch', '-c', name], `Switched to new branch ${name}`)
-            }}
-          />
-        </Box>
-        {blank}
-        {shown.map(v => {
-          const name = v.slice(v.indexOf(':') + 1)
-          const isCurrent = v === `local:${repo.branch}`
-
-          return (
-            <Button key={v} plain dimColor={!isCurrent} onPress={() => checkout($, repo, v)}>
-              {isCurrent ? <Text bold>{`❯ ${name}`}</Text> : `  ${name}`}
-              {isCurrent ? <Text dimColor>{'  current'}</Text> : v.startsWith('remote:') ? <Text dimColor>{'  remote'}</Text> : ''}
-            </Button>
-          )
-        })}
-        {filter && !exact && <Text dimColor wrap="truncate-end">{`  Enter creates ${filter} from ${repo.branch}`}</Text>}
-        {prSection}
-      </Box>
-    )
-
-    const prefs = await read($, settings)
-    const repoRules = rulesOf(await read($, rules), repo.path)
-    const choice = (key: string, label: string, isOn: boolean, press: () => unknown) => (
-      <Button key={key} plain dimColor={!isOn} onPress={press}>
-        {isOn ? <Text bold color="permission">{`● ${label}`}</Text> : `○ ${label}`}
-      </Button>
-    )
-    const setting = (title: string, note: string, choices: ReturnType<typeof choice>[]) => (
-      <Box flexDirection="column">
-        {heading(title)}
-        <Text dimColor wrap="wrap">{`  ${note}`}</Text>
-        <Box gap={2} paddingLeft={2}>
-          {choices}
-        </Box>
-        {blank}
-      </Box>
-    )
-    const page = await read($, settingsPage)
-    const allRules = await read($, rules)
-    const failures = runs.filter(r => r.exitCode !== 0).length
-    const category = (key: string, title: string, note: string, press: () => unknown, isWarning = false) => (
-      <Box key={`row-${key}`} flexDirection="column">
-        <Button key={key} plain onPress={press}>
-          <Text bold>{title}</Text>
-          <Text dimColor>{'  ›'}</Text>
-        </Button>
-        <Text dimColor color={isWarning ? 'warning' : undefined} wrap="truncate-end">{`  ${note}`}</Text>
-        {blank}
-      </Box>
-    )
-    const categoryList = (
-      <Box flexDirection="column">
-        {section('Global')}
-        {category('set:page:general', 'General', 'Background fetch, the band, save points', () => openPage($, PANE, 'general'))}
-        {category('set:page:globalRules', 'Rules for every repo', 'What Claude may edit, protected branches, git commands', () =>
-          openPage($, PANE, 'globalRules'),
-        )}
-        {category('set:page:log', 'Activity', failures > 0 ? `${failures} failed or refused` : `${runs.length} commands run`, () => openPage($, PANE, 'log'), failures > 0)}
-        {section('Repos')}
-        {data.repos.map(one =>
-          category(`set:repo:${one.path}`, one.name, allRules[one.path] ? 'Some rules differ from the global ones' : 'Follows the global rules', async () => {
-            await select($, { repo: one.path, file: null })
-            await openPage($, PANE, 'rules')
-          }),
-        )}
-      </Box>
-    )
-    const back = (title: string) => (
-      <Box flexDirection="column">
-        <Box gap={2}>
-          <Button key="set:back" plain onPress={() => openPage($, PANE, null)}>
-            <Text bold color="permission">[‹ Back]</Text>
-          </Button>
-          <Text>
-            <Text dimColor>{'Settings › '}</Text>
-            <Text bold>{title}</Text>
+      )
+      const generalPage = (
+        <Box flexDirection="column">
+          {back('General')}
+          {setting(
+            'Background fetch',
+            'Fetches every repo with a remote, so ⇣⇡ stay current. Downloads refs only.',
+            [0, 1, 3, 10].map(m =>
+              choice(`set:fetch:${m}`, m === 0 ? 'Off' : `${m} min`, prefs.fetchMinutes === m, () => setSetting($, { fetchMinutes: m })),
+            ),
+          )}
+          {setting('Band follows Claude', 'The band shows the repo Claude last worked in. Off: the repo picked here.', [
+            choice('set:follow:on', 'On', prefs.followClaude, () => setSetting($, { followClaude: true })),
+            choice('set:follow:off', 'Off', !prefs.followClaude, () => setSetting($, { followClaude: false })),
+          ])}
+          {setting('Show ⇣0 ⇡0 when in step', 'Off: the band shows ahead/behind only when there is something to pull or push.', [
+            choice('set:zero:on', 'On', prefs.showZeroSync, () => setSetting($, { showZeroSync: true })),
+            choice('set:zero:off', 'Off', !prefs.showZeroSync, () => setSetting($, { showZeroSync: false })),
+          ])}
+          {setting(
+            'Save points before each prompt',
+            'Records every repo as each prompt starts running, so Review can show and roll back what Claude changed. The newest 20 are kept, outside the stash.',
+            [
+              choice('set:auto:on', 'On', prefs.autoSave, () => setSetting($, { autoSave: true })),
+              choice('set:auto:off', 'Off', !prefs.autoSave, () => setSetting($, { autoSave: false })),
+            ],
+          )}
+          {setting(
+            'Local telemetry',
+            `Logs which hooks and git commands ran, their timings and errors, to a file on this machine. Nothing is sent anywhere.${prefs.telemetry && telemetryFile() ? ` ${telemetryFile()}` : ''}`,
+            [
+              choice('set:telemetry:on', 'On', prefs.telemetry, () => setSetting($, { telemetry: true })),
+              choice('set:telemetry:off', 'Off', !prefs.telemetry, () => setSetting($, { telemetry: false })),
+            ],
+          )}
+          {heading('Pull requests')}
+          <Text dimColor wrap="wrap">
+            {ghState === 'ok'
+              ? '  Shown under Branches, read with the GitHub CLI about once a minute.'
+              : ghState === 'missing'
+                ? '  Need the GitHub CLI (gh), which was not found. Install it from cli.github.com, then run gh auth login.'
+                : ghState === 'signedOut'
+                  ? '  The GitHub CLI is installed but signed out: run gh auth login.'
+                  : '  Checking for the GitHub CLI…'}
           </Text>
         </Box>
-        {blank}
-      </Box>
-    )
-    const logPage = (
-      <Box flexDirection="column">
-        {back('Activity')}
-        {!runs.some(run => run.repo === repo.path) && <Text dimColor>Nothing run yet in this repo. Commands gitsight runs, and calls the rules refused, show here.</Text>}
-        {/* A log: one line per command, newest first, time and outcome in fixed columns; a
-            failure's error sits indented under it. */}
-        {[...runs].filter(run => run.repo === repo.path).reverse().map((run, i) => {
-          const time = run.at ? new Date(run.at).toTimeString().slice(0, 8) : '--:--:--'
-          const isFailed = run.exitCode !== 0
-
-          return (
-            <Box key={`log-${i}`} flexDirection="column">
-              <Text wrap="truncate-end">
-                <Text dimColor>{`${time}  `}</Text>
-                {isFailed ? <Text color="error">{'✗ '}</Text> : <Text color="success">{'✓ '}</Text>}
-                {run.argv.replace(/\s*\n\s*/g, ' ⏎ ')}
-              </Text>
-              {isFailed && run.stderr && (
-                <Text color="error" dimColor wrap="truncate-end">{`            ${lastLine(run.stderr)}`}</Text>
-              )}
-            </Box>
-          )
-        })}
-      </Box>
-    )
-    const generalPage = (
-      <Box flexDirection="column">
-        {back('General')}
-        {setting(
-          'Background fetch',
-          'Fetches every repo with a remote, so ⇣⇡ stay current. Downloads refs only.',
-          [0, 1, 3, 10].map(m =>
-            choice(`set:fetch:${m}`, m === 0 ? 'Off' : `${m} min`, prefs.fetchMinutes === m, () => setSetting($, { fetchMinutes: m })),
-          ),
-        )}
-        {setting('Band follows Claude', 'The band shows the repo Claude last worked in. Off: the repo picked here.', [
-          choice('set:follow:on', 'On', prefs.followClaude, () => setSetting($, { followClaude: true })),
-          choice('set:follow:off', 'Off', !prefs.followClaude, () => setSetting($, { followClaude: false })),
-        ])}
-        {setting('Show ⇣0 ⇡0 when in step', 'Off: the band shows ahead/behind only when there is something to pull or push.', [
-          choice('set:zero:on', 'On', prefs.showZeroSync, () => setSetting($, { showZeroSync: true })),
-          choice('set:zero:off', 'Off', !prefs.showZeroSync, () => setSetting($, { showZeroSync: false })),
-        ])}
-        {setting(
-          'Save points before each prompt',
-          'Records every repo as each prompt starts running, so Review can show and roll back what Claude changed. The newest 20 are kept, outside the stash.',
-          [
-            choice('set:auto:on', 'On', prefs.autoSave, () => setSetting($, { autoSave: true })),
-            choice('set:auto:off', 'Off', !prefs.autoSave, () => setSetting($, { autoSave: false })),
-          ],
-        )}
-        {heading('Pull requests')}
-        <Text dimColor wrap="wrap">
-          {ghState === 'ok'
-            ? '  Shown under Branches, read with the GitHub CLI about once a minute.'
-            : ghState === 'missing'
-              ? '  Need the GitHub CLI (gh), which was not found. Install it from cli.github.com, then run gh auth login.'
-              : ghState === 'signedOut'
-                ? '  The GitHub CLI is installed but signed out: run gh auth login.'
-                : '  Checking for the GitHub CLI…'}
-        </Text>
-      </Box>
-    )
-    // One table: a label column, then the choices; no notes under each row.
-    const ruleRow = (key: string, label: string, control: RenderChildren) => (
-      <Box key={key} gap={2} alignItems="center">
-        <Box width={27} flexShrink={0}>
-          <Text>{label}</Text>
-        </Box>
-        {control}
-      </Box>
-    )
-    const rulesPage = (key: string, title: string) => {
-      const r = rulesOf(allRules, key)
-      const own = key === ALL ? undefined : allRules[key]
-      // In a repo's page a bold label marks a rule that differs from the global one.
-      const label = (text: string, isOwn: boolean) => (isOwn ? <Text bold color="permission">{text}</Text> : <Text>{text}</Text>)
-      const row = (rowKey: string, text: string, isOwn: boolean, control: RenderChildren) => (
-        <Box key={rowKey} gap={2} alignItems="center">
+      )
+      // One table: a label column, then the choices; no notes under each row.
+      const ruleRow = (key: string, label: string, control: RenderChildren) => (
+        <Box key={key} gap={2} alignItems="center">
           <Box width={27} flexShrink={0}>
-            {label(text, isOwn)}
+            <Text>{label}</Text>
           </Box>
           {control}
         </Box>
       )
-      const k = key === ALL ? 'all' : 'rule'
-
-      return (
-        <Box flexDirection="column">
-          {back(title)}
-          {key === ALL ? (
-            <Text dimColor wrap="wrap">Every repo follows these unless its own rules say otherwise.</Text>
-          ) : (
-            <Box gap={2}>
-              <Text dimColor>{own ? 'Highlighted rows differ from the global rules.' : 'Follows the global rules.'}</Text>
-              {own ? <Button key={`${k}:reset`} plain label="[Use global rules]" onPress={() => setRules($, key, null)} /> : ''}
+      const rulesPage = (key: string, title: string) => {
+        const r = rulesOf(allRules, key)
+        const own = key === ALL ? undefined : allRules[key]
+        // In a repo's page a bold label marks a rule that differs from the global one.
+        const label = (text: string, isOwn: boolean) => (isOwn ? <Text bold color="permission">{text}</Text> : <Text>{text}</Text>)
+        const row = (rowKey: string, text: string, isOwn: boolean, control: RenderChildren) => (
+          <Box key={rowKey} gap={2} alignItems="center">
+            <Box width={27} flexShrink={0}>
+              {label(text, isOwn)}
             </Box>
-          )}
-          {blank}
-          {section('Access')}
-          {row(`row-${k}:write`, 'Claude may edit files', own?.isWritable !== undefined, [
-            choice(`${k}:write:on`, 'On', r.isWritable, () => setRules($, key, { isWritable: true })),
-            choice(`${k}:write:off`, 'Off', !r.isWritable, () => setRules($, key, { isWritable: false })),
-          ])}
-          {row(
-            `row-${k}:protected`,
-            'Protected branches',
-            own?.protected !== undefined,
-            <Box borderStyle="round" borderDimColor flexGrow={1} paddingX={1}>
-              <Input
-                key={`${k}:protected`}
-                placeholder="main, release/*"
-                value={r.protected.join(', ')}
-                submitLabel="save"
-                onSubmit={text => void setRules($, key, { protected: text.split(',').map(t => t.trim()).filter(Boolean) })}
-              />
-            </Box>,
-          )}
-          {row(
-            `row-${k}:prefix`,
-            'Branch prefix',
-            own?.branchPrefix !== undefined,
-            <Box borderStyle="round" borderDimColor flexGrow={1} paddingX={1}>
-              <Input
-                key={`${k}:prefix`}
-                placeholder="dev/*"
-                value={r.branchPrefix}
-                submitLabel="save"
-                onSubmit={text => void setRules($, key, { branchPrefix: text.trim() })}
-              />
-            </Box>,
-          )}
-          {blank}
-          {section('Git commands')}
-          {GROUPS.map(g =>
-            row(
-              `row-${k}:${g.id}`,
-              g.label,
-              own?.git?.[g.id] !== undefined,
-              (['allow', 'ask', 'block'] as const).map(v =>
-                choice(`${k}:${g.id}:${v}`, v === 'allow' ? 'Allow' : v === 'ask' ? 'Ask' : 'Block', r.git[g.id] === v, () =>
-                  setRules($, key, { git: { [g.id]: v } }),
+            {control}
+          </Box>
+        )
+        const k = key === ALL ? 'all' : 'rule'
+
+        return (
+          <Box flexDirection="column">
+            {back(title)}
+            {key === ALL ? (
+              <Text dimColor wrap="wrap">Every repo follows these unless its own rules say otherwise.</Text>
+            ) : (
+              <Box gap={2}>
+                <Text dimColor>{own ? 'Highlighted rows differ from the global rules.' : 'Follows the global rules.'}</Text>
+                {own ? <Button key={`${k}:reset`} plain label="[Use global rules]" onPress={() => setRules($, key, null)} /> : ''}
+              </Box>
+            )}
+            {blank}
+            {section('Access')}
+            {row(`row-${k}:write`, 'Claude may edit files', own?.isWritable !== undefined, [
+              choice(`${k}:write:on`, 'On', r.isWritable, () => setRules($, key, { isWritable: true })),
+              choice(`${k}:write:off`, 'Off', !r.isWritable, () => setRules($, key, { isWritable: false })),
+            ])}
+            {row(
+              `row-${k}:protected`,
+              'Protected branches',
+              own?.protected !== undefined,
+              <Box borderStyle="round" borderDimColor flexGrow={1} paddingX={1}>
+                <Input
+                  key={`${k}:protected`}
+                  placeholder="main, release/*"
+                  value={r.protected.join(', ')}
+                  submitLabel="save"
+                  onSubmit={text => void setRules($, key, { protected: text.split(',').map(t => t.trim()).filter(Boolean) })}
+                />
+              </Box>,
+            )}
+            {row(
+              `row-${k}:prefix`,
+              'Branch prefix',
+              own?.branchPrefix !== undefined,
+              <Box borderStyle="round" borderDimColor flexGrow={1} paddingX={1}>
+                <Input
+                  key={`${k}:prefix`}
+                  placeholder="dev/*"
+                  value={r.branchPrefix}
+                  submitLabel="save"
+                  onSubmit={text => void setRules($, key, { branchPrefix: text.trim() })}
+                />
+              </Box>,
+            )}
+            {blank}
+            {section('Git commands')}
+            {GROUPS.map(g =>
+              row(
+                `row-${k}:${g.id}`,
+                g.label,
+                own?.git?.[g.id] !== undefined,
+                (['allow', 'ask', 'block'] as const).map(v =>
+                  choice(`${k}:${g.id}:${v}`, v === 'allow' ? 'Allow' : v === 'ask' ? 'Ask' : 'Block', r.git[g.id] === v, () =>
+                    setRules($, key, { git: { [g.id]: v } }),
+                  ),
                 ),
               ),
-            ),
-          )}
-        </Box>
-      )
-    }
-    const settingsBody = page === 'general' ? generalPage : page === 'rules' ? rulesPage(repo.path, `Rules for ${repo.name}`) : page === 'globalRules' ? rulesPage(ALL, 'Rules for every repo') : page === 'log' ? logPage : categoryList
-
-    const review = data.review?.repo === repo.path ? data.review : null
-    const hm = (ms: number) => {
-      const d = new Date(ms)
-      return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
-    }
-    const pickedReview = review?.files.find(f => f.path === s.file)
-    const reviewBody = !review?.from ? (
-      <Text dimColor wrap="wrap">
-        {prefs.autoSave
-          ? 'Nothing to review yet. A save point is recorded before each prompt runs; what Claude changes after it shows here.'
-          : 'Auto-save is off (Settings › General), so there are no save points to review against.'}
-      </Text>
-    ) : (
-      <Box flexDirection="column">
-        {section('Since')}
-        {review.saves.map(p => (
-          <Button key={`v-from:${p.ref}`} plain dimColor={p.ref !== review.from!.ref} onPress={() => update($, reviewFrom, () => p.ref).then(() => refresh($))}>
-            {p.ref === review.from!.ref ? <Text bold color="permission">{'● '}</Text> : '○ '}
-            <Text dimColor>{`${hm(p.at)}  `}</Text>
-            {p.label}
-          </Button>
-        ))}
-        {blank}
-        {section(`Changed · ${review.files.length}`)}
-        {review.files.length === 0 && <Text dimColor>No changes since this save point.</Text>}
-        {review.files.map(f => {
-          const isPicked = f === pickedReview
-
-          return (
-            <Box key={`row-v:${f.path}`} width={inner} justifyContent="space-between">
-              <Button key={`v:${f.path}`} plain onPress={() => select($, { file: f.path, isStaged: false })}>
-                <Text color={isPicked ? 'permission' : undefined}>{isPicked ? '❯ ' : '  '}</Text>
-                <Text color={codeColor(f.code)}>{f.code}</Text>
-                <Text bold={isPicked}>{`  ${baseName(f.path)}`}</Text>
-                <Text dimColor>{dirName(f.path) ? `  ${dirName(f.path)}` : ''}</Text>
-                <Text dimColor>{f.added + f.removed > 0 ? `  +${f.added} −${f.removed}` : ''}</Text>
-              </Button>
-              <Button key={`v-undo:${f.path}`} label="[↺]" plain dimColor onPress={() => rollBack($, repo, [f.path])} />
-            </Box>
-          )
-        })}
-        {review.commits > 0 && (
-          <Text color="warning" wrap="wrap">{`${review.commits} commit${review.commits === 1 ? '' : 's'} made since; rolling back restores files only.`}</Text>
-        )}
-        {blank}
-        {review.files.length > 0 && (
-          <Box gap={2}>
-            <Button key="v-rollback" plain onPress={() => rollBack($, repo, review.files.map(f => f.path))}>
-              <Text bold backgroundColor="permission" color="inverseText">{` ↺ Roll back ${review.files.length} `}</Text>
-            </Button>
-            <Button key="v-keep" plain label="✓ Keep" onPress={() => keep($, repo)} />
+            )}
           </Box>
-        )}
-        {pickedReview && blank}
-        {pickedReview && diffHeading(`${pickedReview.path} · since ${hm(review.from.at)}`)}
-        {pickedReview &&
-          (data.diff === '' ? <Text dimColor>  No textual diff.</Text> : <Code source={data.diff} format="diff" path={pickedReview.path} wrap="truncate-end" />)}
-      </Box>
-    )
+        )
+      }
+      const settingsBody = page === 'general' ? generalPage : page === 'rules' ? rulesPage(repo.path, `Rules for ${repo.name}`) : page === 'globalRules' ? rulesPage(ALL, 'Rules for every repo') : page === 'log' ? logPage : categoryList
 
-    const body = { review: reviewBody, changes, graph, branches, settings: settingsBody }[current]
-    const hints = {
-      review: 'enter diff · ↺ rolls back',
-      changes: 'space stage · enter opens',
-      graph: head && isUnpushed ? 'enter picks' : '',
-      branches: 'enter switch',
-      settings: page ? 'enter picks · esc back' : 'enter opens',
-    }[current]
-
-    const diffLines = data.diff === '' ? 1 : data.diff.split('\n').length
-    const bodyLines = {
-      review: review?.from ? 6 + review.saves.length + review.files.length + (pickedReview ? 2 + diffLines : 0) : 2,
-      changes: messageRows + 7 + (toPush === null ? 0 : 2) + (repo.staged.length > 0 ? 2 + repo.staged.length : 0) + Math.max(1, repo.changes.length) + (s.file !== null ? 2 + diffLines : 0),
-      graph: data.graph.length + (head && isUnpushed ? 10 + (reword === null ? 0 : 6) : 0),
-      branches: 7 + shown.length + (prSection ? 4 + prRows.length * 2 + (picked !== null ? 1 : 0) : 0),
-      settings: page === 'rules' || page === 'globalRules' ? 16 + GROUPS.length : page === 'log' ? 3 + runs.length : page === 'general' ? 18 : 14 + data.repos.length * 3,
-    }[current]
-    // Header: rule, tabs, rule, picker, blank, repo line, blank. Footer: rule, hints.
-    // Header: rule, tabs, rule, repos line, blank. Footer: rule, hints.
-    const headerRows = current === 'settings' && page !== 'log' ? 4 : 5
-    const isInField = focused === 'message' || focused === 'new-branch' || focused === 'g-message'
-    const hintText = isInField
-      ? 'esc leave field'
-      : [hints, '←→ tabs', '↑↓ rows', s.file !== null ? 'esc close diff' : current === 'settings' && page ? '' : 'esc close'].filter(Boolean).join(' · ')
-    const hintRows = Math.max(1, Math.ceil(textWidth(hintText) / Math.max(1, width - 2)))
-    viewRows = Math.max(3, e.props.scroll.bodyRows - headerRows - 1 - hintRows)
-    maxOffset = Math.max(0, bodyLines - viewRows)
-    const offset = Math.max(0, Math.min(await read($, bodyOffset), maxOffset)) || 0
-
-    // The tab row fits the sidebar's width: icons and words while they fit, then words only,
-    // then only the open tab keeps its word. The pane's own title already says Git.
-    const tabText = (t: (typeof TABS)[number], fit: 'full' | 'words' | 'icons') =>
-      fit === 'full' ? `${t.icon} ${t.word}` : fit === 'words' || t.id === current ? t.word : t.icon
-    const rowWidth = (fit: 'full' | 'words' | 'icons') =>
-      TABS.reduce((n, t) => n + textWidth(tabText(t, fit)) + 3, 0)
-    const fit = (['full', 'words', 'icons'] as const).find(f => rowWidth(f) <= width - 2) ?? 'icons'
-
-    // Laid out as Claude Code's own /plugin screen, drawn exactly as tall as the pane's window:
-    // a rule, the tabs, a rule, the repo picker, the repo line, then the body (which scrolls by
-    // bodyOffset under a fixed header) and the key hints pinned at the bottom.
-    return (
-      <Box flexDirection="column" height={e.props.scroll.bodyRows} paddingX={1}>
-        {rule}
-        <Box gap={1}>
-          {TABS.map(t => (
-            <Button
-              key={`tab-${t.id}`}
-              plain
-              onPress={async () => {
-                await update($, tab, () => t.id)
-                await update($, settingsPage, () => null)
-                await update($, bodyOffset, () => 0)
-                void refresh($).catch(() => undefined)
-              }}
-            >
-              {t.id === current ? (
-                <Text bold backgroundColor="permission" color="inverseText">{` ${tabText(t, fit)} `}</Text>
-              ) : (
-                <Text>{` ${tabText(t, fit)} `}</Text>
-              )}
+      const review = data.review?.repo === repo.path ? data.review : null
+      const hm = (ms: number) => {
+        const d = new Date(ms)
+        return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+      }
+      const pickedReview = review?.files.find(f => f.path === s.file)
+      const reviewBody = !review?.from ? (
+        <Text dimColor wrap="wrap">
+          {prefs.autoSave
+            ? 'Nothing to review yet. A save point is recorded before each prompt runs; what Claude changes after it shows here.'
+            : 'Auto-save is off (Settings › General), so there are no save points to review against.'}
+        </Text>
+      ) : (
+        <Box flexDirection="column">
+          {section('Since')}
+          {review.saves.map(p => (
+            <Button key={`v-from:${p.ref}`} plain dimColor={p.ref !== review.from!.ref} onPress={() => update($, reviewFrom, () => p.ref).then(() => refresh($))}>
+              {p.ref === review.from!.ref ? <Text bold color="permission">{'● '}</Text> : '○ '}
+              <Text dimColor>{`${hm(p.at)}  `}</Text>
+              {p.label}
             </Button>
           ))}
+          {blank}
+          {section(`Changed · ${review.files.length}`)}
+          {review.files.length === 0 && <Text dimColor>No changes since this save point.</Text>}
+          {review.files.map(f => {
+            const isPicked = f === pickedReview
+
+            return (
+              <Box key={`row-v:${f.path}`} width={inner} justifyContent="space-between">
+                <Button key={`v:${f.path}`} plain onPress={() => select($, { file: f.path, isStaged: false })}>
+                  <Text color={isPicked ? 'permission' : undefined}>{isPicked ? '❯ ' : '  '}</Text>
+                  <Text color={codeColor(f.code)}>{f.code}</Text>
+                  <Text bold={isPicked}>{`  ${baseName(f.path)}`}</Text>
+                  <Text dimColor>{dirName(f.path) ? `  ${dirName(f.path)}` : ''}</Text>
+                  <Text dimColor>{f.added + f.removed > 0 ? `  +${f.added} −${f.removed}` : ''}</Text>
+                </Button>
+                <Button key={`v-undo:${f.path}`} label="[↺]" plain dimColor onPress={() => rollBack($, repo, [f.path])} />
+              </Box>
+            )
+          })}
+          {review.commits > 0 && (
+            <Text color="warning" wrap="wrap">{`${review.commits} commit${review.commits === 1 ? '' : 's'} made since; rolling back restores files only.`}</Text>
+          )}
+          {blank}
+          {review.files.length > 0 && (
+            <Box gap={2}>
+              <Button key="v-rollback" plain onPress={() => rollBack($, repo, review.files.map(f => f.path))}>
+                <Text bold backgroundColor="permission" color="inverseText">{` ↺ Roll back ${review.files.length} `}</Text>
+              </Button>
+              <Button key="v-keep" plain label="✓ Keep" onPress={() => keep($, repo)} />
+            </Box>
+          )}
+          {pickedReview && blank}
+          {pickedReview && diffHeading(`${pickedReview.path} · since ${hm(review.from.at)}`)}
+          {pickedReview &&
+            (data.diff === '' ? <Text dimColor>  No textual diff.</Text> : <Code source={data.diff} format="diff" path={pickedReview.path} wrap="truncate-end" />)}
         </Box>
-        {rule}
-        {/* Repos on the left (the open one marked), its branch and sync on the right. */}
-        {(current !== 'settings' || page === 'log') && (
-        <Box justifyContent="space-between">
-          <Box flexWrap="wrap" columnGap={2} flexShrink={1}>
-            {data.repos.map(one => (
-              <Button key={`repo:${one.path}`} plain dimColor={one !== repo} onPress={() => select($, { repo: one.path, file: null })}>
-                {one === repo ? <Text bold>{`❯ ${one.name}`}</Text> : one.name}
-                {isDirty(one) ? '*' : ''}
+      )
+
+      const body = { review: reviewBody, changes, graph, branches, settings: settingsBody }[current]
+      const hints = {
+        review: 'enter diff · ↺ rolls back',
+        changes: 'space stage · enter opens',
+        graph: head && isUnpushed ? 'enter picks' : '',
+        branches: 'enter switch',
+        settings: page ? 'enter picks · esc back' : 'enter opens',
+      }[current]
+
+      const diffLines = data.diff === '' ? 1 : data.diff.split('\n').length
+      const bodyLines = {
+        review: review?.from ? 6 + review.saves.length + review.files.length + (pickedReview ? 2 + diffLines : 0) : 2,
+        changes: messageRows + 7 + (toPush === null ? 0 : 2) + (repo.staged.length > 0 ? 2 + repo.staged.length : 0) + Math.max(1, repo.changes.length) + (s.file !== null ? 2 + diffLines : 0),
+        graph: data.graph.length + (head && isUnpushed ? 10 + (reword === null ? 0 : 6) : 0),
+        branches: 7 + shown.length + (prSection ? 4 + prRows.length * 2 + (picked !== null ? 1 : 0) : 0),
+        settings: page === 'rules' || page === 'globalRules' ? 16 + GROUPS.length : page === 'log' ? 3 + runs.length : page === 'general' ? 18 : 14 + data.repos.length * 3,
+      }[current]
+      // Header: rule, tabs, rule, picker, blank, repo line, blank. Footer: rule, hints.
+      // Header: rule, tabs, rule, repos line, blank. Footer: rule, hints.
+      const headerRows = current === 'settings' && page !== 'log' ? 4 : 5
+      const isInField = focused === 'message' || focused === 'new-branch' || focused === 'g-message'
+      const hintText = isInField
+        ? 'esc leave field'
+        : [hints, '←→ tabs', '↑↓ rows', s.file !== null ? 'esc close diff' : current === 'settings' && page ? '' : 'esc close'].filter(Boolean).join(' · ')
+      const hintRows = Math.max(1, Math.ceil(textWidth(hintText) / Math.max(1, width - 2)))
+      viewRows = Math.max(3, e.props.scroll.bodyRows - headerRows - 1 - hintRows)
+      maxOffset = Math.max(0, bodyLines - viewRows)
+      const offset = Math.max(0, Math.min(await read($, bodyOffset), maxOffset)) || 0
+
+      // The tab row fits the sidebar's width: icons and words while they fit, then words only,
+      // then only the open tab keeps its word. The pane's own title already says Git.
+      const tabText = (t: (typeof TABS)[number], fit: 'full' | 'words' | 'icons') =>
+        fit === 'full' ? `${t.icon} ${t.word}` : fit === 'words' || t.id === current ? t.word : t.icon
+      const rowWidth = (fit: 'full' | 'words' | 'icons') =>
+        TABS.reduce((n, t) => n + textWidth(tabText(t, fit)) + 3, 0)
+      const fit = (['full', 'words', 'icons'] as const).find(f => rowWidth(f) <= width - 2) ?? 'icons'
+
+      // Laid out as Claude Code's own /plugin screen, drawn exactly as tall as the pane's window:
+      // a rule, the tabs, a rule, the repo picker, the repo line, then the body (which scrolls by
+      // bodyOffset under a fixed header) and the key hints pinned at the bottom.
+      return (
+        <Box flexDirection="column" height={e.props.scroll.bodyRows} paddingX={1}>
+          {rule}
+          <Box gap={1}>
+            {TABS.map(t => (
+              <Button
+                key={`tab-${t.id}`}
+                plain
+                onPress={async () => {
+                  await update($, tab, () => t.id)
+                  await update($, settingsPage, () => null)
+                  await update($, bodyOffset, () => 0)
+                  void refresh($).catch(() => undefined)
+                }}
+              >
+                {t.id === current ? (
+                  <Text bold backgroundColor="permission" color="inverseText">{` ${tabText(t, fit)} `}</Text>
+                ) : (
+                  <Text>{` ${tabText(t, fit)} `}</Text>
+                )}
               </Button>
             ))}
           </Box>
-          <Text dimColor wrap="truncate-start">{`⎇ ${repo.branch}  ${sync(repo)}`}</Text>
-        </Box>
-        )}
-        {blank}
-        <Box flexDirection="column" flexGrow={1} flexShrink={1} overflow="hidden">
-          <Box flexDirection="column" flexShrink={0} marginTop={-offset}>
-            {body}
-          </Box>
-        </Box>
-        {rule}
-        {/* Too narrow to dock, the pane sits above the prompt; this takes the whole window instead. */}
-        {e.props.placement === 'inline' ? (
-          <Box justifyContent="space-between" gap={2}>
-            <Box flexShrink={1}>
-              <Text dimColor wrap="wrap">{hintText}</Text>
+          {rule}
+          {/* Repos on the left (the open one marked), its branch and sync on the right. */}
+          {(current !== 'settings' || page === 'log') && (
+          <Box justifyContent="space-between">
+            <Box flexWrap="wrap" columnGap={2} flexShrink={1}>
+              {data.repos.map(one => (
+                <Button key={`repo:${one.path}`} plain dimColor={one !== repo} onPress={() => select($, { repo: one.path, file: null })}>
+                  {one === repo ? <Text bold>{`❯ ${one.name}`}</Text> : one.name}
+                  {isDirty(one) ? '*' : ''}
+                </Button>
+              ))}
             </Box>
-            <Button key="full" plain onPress={() => openGit($, undefined, undefined, true)}>
-              <Text bold color="permission">[⤢ Full screen]</Text>
-            </Button>
+            <Text dimColor wrap="truncate-start">{`⎇ ${repo.branch}  ${sync(repo)}`}</Text>
           </Box>
-        ) : (
-          <Text dimColor wrap="wrap">{hintText}</Text>
-        )}
-      </Box>
-    )
-  })
+          )}
+          {blank}
+          <Box flexDirection="column" flexGrow={1} flexShrink={1} overflow="hidden">
+            <Box flexDirection="column" flexShrink={0} marginTop={-offset}>
+              {body}
+            </Box>
+          </Box>
+          {rule}
+          {/* Too narrow to dock, the pane sits above the prompt; this takes the whole window instead. */}
+          {e.props.placement === 'inline' ? (
+            <Box justifyContent="space-between" gap={2}>
+              <Box flexShrink={1}>
+                <Text dimColor wrap="wrap">{hintText}</Text>
+              </Box>
+              <Button key="full" plain onPress={() => openGit($, undefined, undefined, true)}>
+                <Text bold color="permission">[⤢ Full screen]</Text>
+              </Button>
+            </Box>
+          ) : (
+            <Text dimColor wrap="wrap">{hintText}</Text>
+          )}
+        </Box>
+      )
+    }),
+  )
 }
 
 function codeColor(code: string): string {

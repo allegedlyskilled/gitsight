@@ -51,6 +51,15 @@ You can also make a repo read-only for Claude, protect branches so Claude has to
 
 Before each prompt, including queued ones, gitsight records the working tree of every repo as a save point. Untracked files are included; ignored ones aren't. Save points are kept as `refs/gitsight/saves/*`, out of your branches, stash and graph, and only the last 20 per repo are kept. A rollback saves the current files first, so it can be undone from Review too. Save points can be turned off in Settings.
 
+## Local telemetry
+
+For working on gitsight itself. Turn on Local telemetry under Settings, General and each hook run and each git or gh command is timed and logged to `telemetry/<time>.jsonl` in the plugin's data folder (`~/.claude/plugins/data/gitsight-<marketplace>/`), with the path shown under the setting. Nothing is sent anywhere, and no repo path, file name, diff or commit message is written: lines hold event names, the command's first word (`git status`), outcomes, durations and error messages, which can name a path.
+
+- The first line, `telemetry.on`, has the plugin version, so you can tell a reload picked up your change. Each reload starts a new file, and the newest 10 are kept.
+- Hooks that run on every frame or keystroke, the 5-second look at the repos (`tick`), and git and gh commands get a line only when they fail. They are still counted. A non-zero exit from git is an answer, not a failure.
+- The file is rewritten every 5 seconds while there is something new. Its last line, `totals`, has each hook's and command's count, average and longest time in milliseconds, and its errors. A hook's time includes what it waited for, `next` among it.
+- Activity, under Settings, still lists the commands gitsight ran in this session with their output.
+
 ## Tests
 
 ```
