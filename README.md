@@ -2,7 +2,7 @@
 
 A Claude Code mod for working in git repos alongside Claude. It adds a `/git` pane with your changes, history, branches and pull requests, and a band above the prompt with the current branch. It also lets you set what Claude may do in each repo, and it saves the working tree before every prompt, so you can review and roll back what Claude changed.
 
-It works with one repo, or with a folder that holds several repos side by side.
+It works with one repo, or with a folder that holds several repos, side by side or grouped one folder down (`repos/api`, `repos/web`).
 
 ## Install
 

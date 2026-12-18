@@ -123,21 +123,32 @@ let maxOffset = 0
 // Repos whose last background fetch failed: logged once, not every three minutes.
 const fetchFailed = new Set<string>()
 
-// The session's folder is a workspace: itself if it is a repo, plus every repo one level down
-// (checkouts nested inside it included). Started inside a repo's subfolder, that repo alone.
-// shortcut: one level deep only; scan deeper if a workspace groups repos in folders.
+// The session's folder is a workspace: itself if it is a repo, plus the repos inside it. Started
+// inside a repo's subfolder, that repo comes last, after any the subfolder holds.
 async function findRepos($: $, cwd: string): Promise<string[]> {
   const top = await $.process.run(['git', '-C', cwd, 'rev-parse', '--show-toplevel'])
-  const isRepo = top.exitCode === 0
-  if (isRepo && top.stdout.trim() !== cwd) return [top.stdout.trim()]
-  const found: string[] = isRepo ? [cwd] : []
-  for (const entry of await $.fs.list(cwd)) {
-    if (entry.kind !== 'dir') continue
-    const path = `${cwd}/${entry.name}`
-    if (await $.fs.exists(`${path}/.git`)) found.push(path)
-  }
+  const root = top.exitCode === 0 ? top.stdout.trim() : null
+  const nested = await nestedRepos($, cwd, 2)
+  if (root === null) return nested
 
-  return found
+  return root === cwd ? [cwd, ...nested] : [...nested, root]
+}
+
+// shortcut: two levels deep, and not inside a repo it found; scan deeper if workspaces nest further.
+async function nestedRepos($: $, dir: string, depth: number): Promise<string[]> {
+  const folders = (await $.fs.list(dir)).filter(entry => entry.kind === 'dir')
+  const found = await Promise.all(
+    folders.map(async ({ name }) => {
+      const path = `${dir}/${name}`
+      if (await $.fs.exists(`${path}/.git`)) return [path]
+      // A hidden folder may be a repo, but what it holds (caches, worktrees) is not the workspace's.
+      if (depth === 1 || name.startsWith('.') || name === 'node_modules') return []
+      // A folder that cannot be read hides only itself.
+      return nestedRepos($, path, depth - 1).catch(() => [])
+    }),
+  )
+
+  return found.flat()
 }
 
 async function git($: $, repo: string, args: string[], timeoutMs = 30_000, env: Record<string, string> = {}) {

@@ -24,12 +24,17 @@ const PANE = {
 
 type Run = (argv: readonly string[]) => { exitCode: number; stdout: string; stderr?: string } | undefined
 
-// A workspace /w holding the repos `dirs`; `run` answers git calls first, OUT the rest.
+// A workspace /w holding the repos `dirs` (a path such as `repos/api` for a nested one); `run`
+// answers git calls first, OUT the rest.
 async function start($: any, on: any, dirs = ['app'], run: Run = () => undefined, isRepoRoot = false, saved: unknown[] = [], stored: Record<string, unknown> = {}, toolCalls: any[] = []) {
   on('command.register', () => ({ value: { command: 'git' } }))
   on('session.start', (_: unknown, e: { cwd: string }) => ({ cwd: e.cwd }))
-  on('fs.list', () => ({ value: dirs.map(name => ({ name, kind: 'dir', size: 0, mtimeMs: 0, isLink: false })) }))
-  on('fs.exists', () => ({ value: true }))
+  on('fs.list', (_: unknown, e: { path: string }) => {
+    const below = dirs.map(dir => `/w/${dir}`).filter(path => path.startsWith(`${e.path}/`))
+    const names = [...new Set(below.map(path => path.slice(e.path.length + 1).split('/')[0]!))]
+    return { value: names.map(name => ({ name, kind: 'dir', size: 0, mtimeMs: 0, isLink: false })) }
+  })
+  on('fs.exists', (_: unknown, e: { path: string }) => ({ value: !e.path.endsWith('/.git') || dirs.some(dir => e.path === `/w/${dir}/.git`) }))
   on('session.root', () => ({ value: '/w' }))
   on('session.cwd', () => ({ value: '/w/app' }))
   on('clock.now', () => ({ value: 0 }))
@@ -109,6 +114,33 @@ test('a repo whose folder name starts with a dot is listed', async ($, on) => {
   const ui = await $.ui.mount(BAND)
 
   expect(await ui.find({ type: 'Text', text: /▣ \.github/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('repos grouped in a folder are listed, but not those in hidden folders, node_modules or deeper', async ($, on) => {
+  await start($, on, ['repos/api', 'repos/web', '.cache/tool', 'node_modules/dep', 'a/b/deep'])
+  const ui = await $.ui.mount(PANE)
+  for (const dir of ['repos/api', 'repos/web']) expect(await ui.find({ key: `repo:/w/${dir}` })).toBeDefined()
+  for (const dir of ['.cache/tool', 'node_modules/dep', 'a/b/deep']) expect(await ui.find({ key: `repo:/w/${dir}` })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a workspace inside another repo shows its own repos first, follows edits to them, and lists the outer one', async ($, on) => {
+  await start($, on, ['repos/api', 'repos/web'], argv =>
+    argv[2] === '/w' && argv[4] === '--show-toplevel' ? { exitCode: 0, stdout: '/outer\n' } : undefined,
+  )
+  const ui = await $.ui.mount(BAND)
+  expect(await ui.find({ type: 'Text', text: /▣ api/ })).toBeDefined()
+  expect((await ui.find({ key: 'repos' }))?.text).toMatch(/\+2 repos/)
+  await $.tool.call({ tool: 'Edit', file_path: '/w/repos/web/x.ts', old_string: 'a', new_string: 'b' })
+  expect(await ui.find({ type: 'Text', text: /▣ web/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a plain subfolder of a repo shows that repo', async ($, on) => {
+  await start($, on, [], argv => (argv[2] === '/w' && argv[4] === '--show-toplevel' ? { exitCode: 0, stdout: '/outer\n' } : undefined))
+  const ui = await $.ui.mount(BAND)
+  expect(await ui.find({ type: 'Text', text: /▣ outer/ })).toBeDefined()
   await ui.unmount()
 })
 
