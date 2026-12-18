@@ -22,7 +22,7 @@ The band sits above the prompt. It shows the repo, its branch, how far it is ahe
 `/git` opens the pane. It docks beside the transcript when the terminal is at least 110 columns wide, and opens full screen when it's narrower.
 
 - **Review**: what changed since a save point, file by file, with the diff. Roll back one file or all of them, or keep the changes.
-- **Changes**: stage and unstage files or everything at once, read diffs, and commit. ✨ Draft message writes a message with a small model: about the staged changes only, or a short overview when nothing is staged. Once there are commits to push, a line under Commit says so and offers Push, which publishes a new branch, and pulls first when the branch is behind.
+- **Changes**: stage and unstage files or everything at once, read diffs, and commit. ✨ Draft message writes a message with a small model: about the staged changes only, or a short overview when nothing is staged. Commit & push does both at once. It publishes a new branch, and pulls first when the branch is behind. The branch line at the top offers Push when commits are waiting, Sync when there is something to pull, and Publish for a new branch.
 - **Graph**: the commit graph. While the last commit isn't pushed, you can undo it (its changes stay staged), reword it, or push it.
 - **Branches**: one field to find or create a branch, the branch list, stash and pop, and the repo's open pull requests with their target branch, checks and review state. A pull request can be opened in the browser, checked out, or marked ready or draft. gitsight doesn't merge or close pull requests.
 - **Settings**: general settings, the rules (for every repo and per repo), and Activity, a log of the commands gitsight ran.

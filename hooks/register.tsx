@@ -494,14 +494,17 @@ async function selected($: $): Promise<Repo | undefined> {
   return repos.find(one => one.path === s.repo) ?? repos[0]
 }
 
-async function commit($: $, text: string) {
+// `isPushing`: pushes the commit too, or publishes a branch with no upstream.
+async function commit($: $, text: string, isPushing = false) {
   const repo = await selected($)
   if (!repo) return
   if (text.trim() === '') return $.ui.toast('Write a commit message first')
   if (repo.staged.length === 0) return $.ui.toast('Stage files first')
-  if (await act($, repo.path, ['commit', '-m', commitText(wrapLines(text, 72))], `Committed to ${repo.branch}`)) {
-    await update($, message, () => '')
-  }
+  // Pulled first: once there is a new commit, a branch that is behind no longer fast-forwards.
+  if (isPushing && repo.behind > 0 && !(await pull($, repo))) return
+  if (!(await act($, repo.path, ['commit', '-m', commitText(wrapLines(text, 72))], `Committed to ${repo.branch}`))) return
+  await update($, message, () => '')
+  if (isPushing) await (repo.upstream === null ? syncRepo($, repo) : push($, repo))
 }
 
 // Each acts on the repo it is handed (a band row's own), else on the one selected in the sidebar.
@@ -524,11 +527,11 @@ async function push($: $, of?: Repo) {
 }
 
 // The band's ↓↑ value, pressed: publishes a branch with no upstream, fetches one already in
-// step, else pulls (fast-forward only) and then pushes.
+// step, else pulls (fast-forward only) and then pushes what is waiting.
 async function syncRepo($: $, repo: Repo) {
   if (repo.upstream === null) return void (await act($, repo.path, ['push', '-u', 'origin', 'HEAD'], `Published ${repo.branch}`, 120_000))
   if (repo.ahead + repo.behind === 0) return fetch($, repo)
-  if (await pull($, repo)) await push($, repo)
+  if ((await pull($, repo)) && repo.ahead > 0) await push($, repo)
 }
 
 // What pushing this repo means now, as a button label, or null with nothing to push.
@@ -546,13 +549,6 @@ export function pushLabel(repo: Pick<Repo, 'upstream' | 'ahead' | 'behind'>, has
   if (repo.upstream === null) return hasCommits ? '[☁ Publish]' : null
   if (repo.ahead === 0) return null
   return repo.behind > 0 ? `[⇅ Pull ${repo.behind}, push ${repo.ahead}]` : `[↑ Push ${repo.ahead}]`
-}
-
-// The branch's unpushed state in words, beside the push button.
-function unpushedText(repo: Repo): string {
-  if (repo.upstream === null) return `${repo.branch} isn't published yet`
-  const commits = `${repo.ahead} commit${repo.ahead === 1 ? '' : 's'}`
-  return repo.behind > 0 ? `${commits} to push, ${repo.behind} to pull · ${repo.upstream}` : `${commits} not pushed to ${repo.upstream}`
 }
 
 async function fetch($: $, of?: Repo) {
@@ -880,7 +876,7 @@ function rowLine(data: Snapshot, repo: Repo, at: Tab, key: string): number {
   if (at === 'changes') {
     if (key === 'message') return 0
     const staged = repo.staged.findIndex(f => `s:${f.path}` === key)
-    const top = messageRows + 2 + 2 + (pushLabel(repo, data.graph.some(line => line.sha !== '')) === null ? 0 : 2)
+    const top = messageRows + 2 + 2
     if (staged >= 0) return top + 1 + staged
     const head = repo.staged.length > 0 ? top + 3 + repo.staged.length : top + 1
     return head + Math.max(0, repo.changes.findIndex(f => `c:${f.path}` === key))
@@ -1332,6 +1328,15 @@ export const register: Register = on => {
       // The graph's newest commit, and the push the repo needs: Changes and Graph both offer it.
       const head = data.graph.find(line => line.sha !== '')
       const toPush = pushLabel(repo, head !== undefined)
+      // Lit once pressing it would commit: files staged and a message written.
+      const canCommit = repo.staged.length > 0 && draft.trim() !== ''
+      const commitLabel = repo.staged.length > 0 ? ` ✓ Commit ${repo.staged.length} ` : ' ✓ Commit '
+      // The message's buttons stay on one line: their words shorten until the row fits (✨ takes two cells).
+      const words =
+        [
+          { push: '↑ Commit & push', clear: '✕ Clear', draft: '✨ Draft message' },
+          { push: '↑ & push', clear: '✕', draft: '✨ Draft' },
+        ].find(w => textWidth(commitLabel + w.push + w.draft) + 1 + 4 + (draft === '' ? 0 : textWidth(w.clear) + 2) <= inner) ?? { push: '↑ & push', clear: '✕', draft: '✨' }
       const changes = (
         <Box flexDirection="column">
           {/* Same key either way, so the focus ring moving onto it swaps in the field. */}
@@ -1381,25 +1386,22 @@ export const register: Register = on => {
               </Box>
             )}
           </Box>
-          <Box gap={2}>
-            <Button key="commit" plain onPress={() => commit($, draft)}>
-              {repo.staged.length > 0 ? (
-                <Text bold backgroundColor="permission" color="inverseText">{` ✓ Commit ${repo.staged.length} `}</Text>
-              ) : (
-                <Text dimColor>{' ✓ Commit (stage files first) '}</Text>
-              )}
-            </Button>
-            <Button key="ai" plain dimColor={!isDirty(repo)} label="✨ Draft message" onPress={() => aiMessage($)} />
-            {draft !== '' && <Button key="clear-message" plain dimColor label="✕ Clear" onPress={() => update($, message, () => '')} />}
-          </Box>
-          {/* Not about the message: its own line, the state on the left and the action at the right. */}
-          {toPush !== null && blank}
-          {toPush !== null && (
-            <Box width={inner} justifyContent="space-between">
-              <Text dimColor wrap="truncate-end">{unpushedText(repo)}</Text>
-              <Button key="push" plain dimColor label={toPush} onPress={() => syncRepo($, repo)} />
+          <Box width={inner} justifyContent="space-between">
+            <Box gap={2}>
+              <Button key="commit" plain onPress={() => commit($, draft)}>
+                {canCommit ? (
+                  <Text bold backgroundColor="permission" color="inverseText">{commitLabel}</Text>
+                ) : (
+                  <Text dimColor>{commitLabel}</Text>
+                )}
+              </Button>
+              <Button key="commit-push" plain dimColor={!canCommit} label={words.push} onPress={() => commit($, draft, true)} />
             </Box>
-          )}
+            <Box gap={2}>
+              {draft !== '' && <Button key="clear-message" plain dimColor label={words.clear} onPress={() => update($, message, () => '')} />}
+              <Button key="ai" plain dimColor={!isDirty(repo)} label={words.draft} onPress={() => aiMessage($)} />
+            </Box>
+          </Box>
           {blank}
           {repo.staged.length > 0 &&
             listHeading(`Staged · ${repo.staged.length}`, 'unstage-all', '[− all]', () =>
@@ -1858,7 +1860,7 @@ export const register: Register = on => {
       const diffLines = data.diff === '' ? 1 : data.diff.split('\n').length
       const bodyLines = {
         review: review?.from ? 6 + review.saves.length + review.files.length + (pickedReview ? 2 + diffLines : 0) : 2,
-        changes: messageRows + 7 + (toPush === null ? 0 : 2) + (repo.staged.length > 0 ? 2 + repo.staged.length : 0) + Math.max(1, repo.changes.length) + (s.file !== null ? 2 + diffLines : 0),
+        changes: messageRows + 7 + (repo.staged.length > 0 ? 2 + repo.staged.length : 0) + Math.max(1, repo.changes.length) + (s.file !== null ? 2 + diffLines : 0),
         graph: data.graph.length + (head && isUnpushed ? 10 + (reword === null ? 0 : 6) : 0),
         branches: 7 + shown.length + (prSection ? 4 + prRows.length * 2 + (picked !== null ? 1 : 0) : 0),
         settings: page === 'rules' || page === 'globalRules' ? 16 + GROUPS.length : page === 'log' ? 3 + runs.length : page === 'general' ? 18 : 14 + data.repos.length * 3,
@@ -1867,6 +1869,8 @@ export const register: Register = on => {
       // line and a blank in Review and Changes; Graph and Branches show it in their rows. Footer: rule, hints.
       const hasRepos = current !== 'settings' || page === 'log'
       const hasBranchLine = current === 'review' || current === 'changes'
+      // Nothing to pull or push: no button. Behind: the counts beside it say which way, so one word does.
+      const branchAction = repo.upstream !== null && repo.behind > 0 ? '[⇅ Sync]' : toPush
       const repoWidths = data.repos.map(one => textWidth(one.name) + (one === repo ? 2 : 0) + (isDirty(one) ? 1 : 0))
       const headerRows = 4 + (hasRepos ? wrappedRows(repoWidths, 2, width - 2) : 0) + (hasBranchLine ? 2 : 0)
       const isInField = focused === 'message' || focused === 'new-branch' || focused === 'g-message'
@@ -1926,7 +1930,32 @@ export const register: Register = on => {
           )}
           {blank}
           {/* Over the scrolling body, so it stays in sight; a long branch loses its middle, never its sync. */}
-          {hasBranchLine && <Text dimColor>{`⎇ ${middle(repo.branch, Math.max(8, width - 6 - textWidth(sync(repo))))}  ${sync(repo)}`}</Text>}
+          {hasBranchLine && (
+            <Box width={inner} justifyContent="space-between">
+              <Box flexShrink={1}>
+                <Text wrap="truncate-end">
+                  <Text color="permission">⎇ </Text>
+                  <Text bold>{middle(repo.branch, Math.max(8, inner - 4 - textWidth(sync(repo)) - (branchAction === null ? 0 : textWidth(branchAction) + 2)))}</Text>
+                  {'  '}
+                  {repo.upstream === null ? (
+                    <Text dimColor>{sync(repo)}</Text>
+                  ) : (
+                    <Text>
+                      <Text color={repo.behind > 0 ? 'warning' : undefined} dimColor={repo.behind === 0}>{`⇣${repo.behind} `}</Text>
+                      <Text color={repo.ahead > 0 ? 'suggestion' : undefined} dimColor={repo.ahead === 0}>{`⇡${repo.ahead}`}</Text>
+                    </Text>
+                  )}
+                </Text>
+              </Box>
+              {branchAction !== null && (
+                <Box flexShrink={0}>
+                  <Button key="push" plain onPress={() => syncRepo($, repo)}>
+                    <Text bold color="permission">{branchAction}</Text>
+                  </Button>
+                </Box>
+              )}
+            </Box>
+          )}
           {hasBranchLine && blank}
           <Box flexDirection="column" flexGrow={1} flexShrink={1} overflow="hidden">
             <Box flexDirection="column" flexShrink={0} marginTop={-offset}>

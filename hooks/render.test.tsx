@@ -320,7 +320,9 @@ test('only Review and Changes have a branch line, and a long branch keeps its sy
     await ui.press({ key: `tab-${tab}` })
     const line = (await ui.find({ type: 'Text', text: /^⎇ dev\// }))?.text ?? ''
     expect(line).toMatch(/…\S*name  ⇣0 ⇡1$/)
-    expect(line.length).toBeLessThanOrEqual(78)
+    const button = (await ui.find({ key: 'push' }))?.text ?? ''
+    expect(button).toBe('[↑ Push 1]')
+    expect(line.length + 2 + button.length).toBeLessThanOrEqual(76)
   }
   for (const tab of ['graph', 'branches', 'settings']) {
     await ui.press({ key: `tab-${tab}` })
@@ -677,6 +679,103 @@ test('Changes and Graph offer a push when commits are waiting, and pressing it p
   await settle(() => false)
   expect(await ui.find({ key: 'push' })).toBeUndefined()
   await ui.unmount()
+})
+
+// What Commit & push runs in a repo whose status line is `head`, where the git command `failing` fails.
+async function commitAndPush($: any, on: any, head: string, staged = 'A  src/b.ts\0', failing = '') {
+  const ran: string[] = []
+  await start($, on, ['app'], argv => {
+    const sub = argv[3] ?? ''
+    if (sub === 'status') return { exitCode: 0, stdout: `## ${head}\0${staged} M src/a.ts\0` }
+    if (!['commit', 'push', 'pull', 'fetch'].includes(sub) || argv.includes('--quiet')) return undefined
+    ran.push(argv.slice(3).join(' '))
+    return { exitCode: sub === failing ? 1 : 0, stdout: '' }
+  })
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'tab-changes' })
+  await ui.key({ key: 'x', in: 'message' })
+  await ui.press({ key: 'commit-push' })
+  await settle(() => false)
+  await ui.unmount()
+  return ran
+}
+
+test('Commit & push pushes the new commit of a branch that was in step', async ($, on) => {
+  expect(await commitAndPush($, on, 'main...origin/main')).toEqual(['commit -m x', 'push'])
+})
+
+test('Commit & push publishes a branch with no upstream', async ($, on) => {
+  expect(await commitAndPush($, on, 'main')).toEqual(['commit -m x', 'push -u origin HEAD'])
+})
+
+test('Commit & push pulls before it commits on a branch that is behind', async ($, on) => {
+  expect(await commitAndPush($, on, 'main...origin/main [behind 2]')).toEqual(['pull --ff-only', 'commit -m x', 'push'])
+})
+
+test('Commit & push commits nothing when the pull fails', async ($, on) => {
+  expect(await commitAndPush($, on, 'main...origin/main [behind 2]', undefined, 'pull')).toEqual(['pull --ff-only'])
+})
+
+test('Commit & push pushes nothing when the commit fails', async ($, on) => {
+  expect(await commitAndPush($, on, 'main...origin/main [ahead 1]', undefined, 'commit')).toEqual(['commit -m x'])
+})
+
+test('Commit & push with nothing staged runs nothing', async ($, on) => {
+  expect(await commitAndPush($, on, 'main...origin/main [behind 2]', '')).toEqual([])
+})
+
+test('the branch line offers Sync when behind, Push when only ahead, Publish when new, and nothing in step', async ($, on) => {
+  let head = ''
+  const ran: string[] = []
+  await start($, on, ['app'], argv => {
+    if (argv[3] === 'status') return { exitCode: 0, stdout: `## ${head}\0 M src/a.ts\0` }
+    if (argv[3] === 'push' || argv[3] === 'pull') ran.push(argv.slice(3).join(' '))
+    return undefined
+  })
+  const ui = await $.ui.mount(PANE)
+  for (const [to, label, runs] of [
+    ['main...origin/main', undefined, []],
+    ['main...origin/main [behind 2]', '[⇅ Sync]', ['pull --ff-only']],
+    ['main...origin/main [ahead 1, behind 2]', '[⇅ Sync]', ['pull --ff-only', 'push']],
+    ['main...origin/main [ahead 1]', '[↑ Push 1]', ['pull --ff-only', 'push']],
+    ['main', '[☁ Publish]', ['push -u origin HEAD']],
+  ] as const) {
+    head = to
+    await ui.press({ key: 'tab-changes' })
+    await settle(() => false)
+    expect((await ui.find({ key: 'push' }))?.text).toBe(label)
+    if (to === 'main...origin/main') expect(await ui.find({ type: 'Text', text: /^⎇ main  ⇣0 ⇡0$/ })).toBeDefined()
+    if (label) await ui.press({ key: 'push' })
+    expect(ran.splice(0)).toEqual([...runs])
+  }
+  await ui.unmount()
+})
+
+test('both commit buttons are dim until files are staged and a message is written', async ($, on) => {
+  await start($, on)
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'tab-changes' })
+  const isDim = async () => [
+    (await ui.find({ type: 'Text', text: /^ ✓ Commit 1 $/ }))?.props.dimColor === true,
+    (await ui.find({ key: 'commit-push' }))?.props.dimColor === true,
+  ]
+  expect(await isDim()).toEqual([true, true])
+  await ui.key({ key: 'x', in: 'message' })
+  await settle(() => false)
+  expect(await isDim()).toEqual([false, false])
+  await ui.unmount()
+})
+
+test('the message buttons shorten to fit a narrow pane', async ($, on) => {
+  await start($, on)
+  for (const [bodyColumns, push, draft] of [[80, '↑ Commit & push', '✨ Draft message'], [44, '↑ & push', '✨ Draft'], [34, '↑ & push', '✨']] as const) {
+    const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns } })
+    await ui.press({ key: 'tab-changes' })
+    if (bodyColumns === 80) await ui.key({ key: 'x', in: 'message' })
+    expect((await ui.find({ key: 'commit-push' }))?.text).toBe(push)
+    expect((await ui.find({ key: 'ai' }))?.text).toBe(draft)
+    await ui.unmount()
+  }
 })
 
 // The rows the band stacks after gitsight's list hook has run on `plugins`.
