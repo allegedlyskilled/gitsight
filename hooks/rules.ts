@@ -21,6 +21,35 @@ export const DEFAULT_RULES: RepoRules = {
 
 export type GitCall = { dir: string; args: string[]; text: string }
 
+// Text handed to another shell is code even inside quotes, and $'...' has quoting rules of its
+// own: with either in it, a command is cut at every separator, so nothing in it is missed.
+const OTHER_SHELL = /\$'|\b(eval|(ba|z|da|k|fi)?sh)\b/
+const HEREDOC = /(?<!<)<<-?[ \t]*(['"]?)([A-Za-z_]\w*)\1([^\n]*)\n([\s\S]*?)\n[ \t]*\2[ \t]*(?=\n|\)|$)/g
+const SEPARATOR = /&&|\|\||[;|\n]/g
+// An escaped character, a comment, a quoted string or a separator, whichever comes first.
+const PIECE = /\\[\s\S]|(?<=^|[\s;&|])#[^\n]*|"(?:[^"\\]|\\[\s\S])*"|'[^']*'|&&|\|\||[;|\n]/g
+
+// A shell command cut into its simple commands. A separator in a quoted string, a comment or a
+// heredoc is text, so a commit message or a grep pattern naming a git command is not a call.
+function segments(command: string): string[] {
+  if (OTHER_SHELL.test(command)) return command.split(SEPARATOR)
+  // A heredoc with an unquoted end mark, and a "string", still run what is in $( ) or backticks.
+  const runs = (text: string) => /\$\(|`/.test(text)
+  const text = command.replace(HEREDOC, (all, quote: string, _end, rest: string, body: string) => (quote || !runs(body) ? `<<_${rest}\n` : all))
+  const out: string[] = []
+  let from = 0
+  const cut = (at: number, length: number) => {
+    out.push(text.slice(from, at))
+    from = at + length
+  }
+  for (const m of text.matchAll(PIECE)) {
+    if (/^(&&|\|\||[;|\n])$/.test(m[0])) cut(m.index, m[0].length)
+    else if (m[0].startsWith('"') && runs(m[0])) for (const s of m[0].matchAll(SEPARATOR)) cut(m.index + s.index, s[0].length)
+  }
+
+  return [...out, text.slice(from)]
+}
+
 // Splits a shell command into the git calls it makes, each with the folder it runs in
 // (following `cd` and `git -C`).
 // shortcut: reads the command text only; git run inside a script, an alias or `sh -c "..."`
@@ -28,7 +57,7 @@ export type GitCall = { dir: string; args: string[]; text: string }
 export function gitCalls(command: string, cwd: string): GitCall[] {
   const calls: GitCall[] = []
   let dir = cwd
-  for (const segment of command.split(/&&|\|\||;|\||\n/)) {
+  for (const segment of segments(command)) {
     const words = tokens(segment)
     while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0]!)) words.shift()
     if (words[0] === 'cd' && words[1]) {
@@ -73,9 +102,10 @@ export function groupOf(args: string[]): GitGroup | null {
       return has('--amend') ? 'history' : 'commit'
     case 'reset':
       if (has('--hard', '--merge', '--keep')) return 'discard'
-      return rest.some(a => !a.startsWith('-')) && !rest.includes('--') ? 'history' : null
+      // One name may be a ref; two are a ref and a path, which only unstages the path.
+      return rest.filter(a => !a.startsWith('-')).length === 1 && !rest.includes('--') ? 'history' : null
     case 'clean':
-      return has('-n', '--dry-run') ? null : 'discard'
+      return (rest.includes('--') ? rest.slice(0, rest.indexOf('--')) : rest).some(a => a === '--dry-run' || /^-[a-z]*n[a-z]*$/i.test(a)) ? null : 'discard'
     case 'restore':
       return has('--staged', '-S') && !has('--worktree', '-W') ? null : 'discard'
     case 'checkout':
@@ -99,7 +129,8 @@ export function groupOf(args: string[]): GitGroup | null {
     case 'am':
     case 'filter-branch':
     case 'filter-repo':
-      return 'history'
+      // Carries on with a step that was already let through.
+      return has('--continue') ? null : 'history'
     default:
       return null
   }

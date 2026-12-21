@@ -13,6 +13,29 @@ test('finds the git calls in a shell command and the folder each runs in', () =>
   expect(gitCalls('ls && echo git push', '/w')).toEqual([])
 })
 
+test('git named in a message, a pattern or a comment is not a call', () => {
+  const groups = (command: string) => gitCalls(command, '/w').map(c => groupOf(c.args))
+
+  expect(groups('git commit -m "Explain undo\n\ngit reset --hard is gone"')).toEqual(['commit'])
+  expect(groups(`git commit -m "$(cat <<'EOF'\nExplain undo\n\ngit merge now asks\nEOF\n)" && git push`)).toEqual(['commit', 'push'])
+  expect(groups('grep -nE "git push|git reset --hard|git clean" README.md')).toEqual([])
+  expect(groups("echo 'a; git stash drop; b' # then; git clean -fd")).toEqual([])
+})
+
+test('a git call is still found where quoting could hide it', () => {
+  const groups = (command: string) => gitCalls(command, '/w').map(c => groupOf(c.args))
+
+  expect(groups('bash -c "cd app && git reset --hard && ls"')).toEqual(['discard'])
+  expect(groups('bash <<EOF\ngit reset --hard\nEOF')).toEqual(['discard'])
+  expect(groups('eval "cd app; git clean -fd"')).toEqual(['discard'])
+  expect(groups('echo "$(cd app && git reset --hard && ls)"')).toEqual(['discard'])
+  expect(groups('cat <<EOF\n$(cd app\ngit reset --hard\n)\nEOF')).toEqual(['discard'])
+  expect(groups("# don't\ngit reset --hard # it's")).toEqual(['discard'])
+  expect(groups("echo it\\'s\ngit reset --hard\necho it\\'s")).toEqual(['discard'])
+  expect(groups("echo $'it\\'s'\ngit reset --hard\necho 'x'")).toEqual(['discard'])
+  expect(groups('echo "open\ngit reset --hard')).toEqual(['discard'])
+})
+
 test('sorts git calls into rule groups', () => {
   const g = (cmd: string) => groupOf(cmd.split(' '))
 
@@ -24,6 +47,12 @@ test('sorts git calls into rule groups', () => {
   expect(g('reset --hard HEAD')).toBe('discard')
   expect(g('reset HEAD~1')).toBe('history')
   expect(g('reset -- a.ts')).toBe(null)
+  expect(g('reset -q HEAD a.ts')).toBe(null)
+  expect(g('reset --hard HEAD a.ts')).toBe('discard')
+  expect(g('clean -nd')).toBe(null)
+  expect(g('clean -fd -- -n')).toBe('discard')
+  expect(g('rebase --continue')).toBe(null)
+  expect(g('rebase --abort')).toBe('history')
   expect(g('restore --staged a.ts')).toBe(null)
   expect(g('restore a.ts')).toBe('discard')
   expect(g('checkout -- a.ts')).toBe('discard')

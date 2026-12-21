@@ -40,8 +40,9 @@ async function start($: any, on: any, dirs = ['app'], run: Run = () => undefined
   on('clock.now', () => ({ value: 0 }))
   on('ui.toast', () => ({ value: undefined }))
   on('store.get', (_: unknown, e: { key: string }) => ({ value: stored[e.key] }))
-  on('store.set', (_: unknown, e: { value: unknown }) => {
+  on('store.set', (_: unknown, e: { key: string; value: unknown }) => {
     saved.push(e.value)
+    stored[e.key] = e.value
     return { value: { isSet: true, version: 1 } }
   })
   on('ui.focus', () => ({}))
@@ -476,6 +477,19 @@ test('global rules reach every repo, a repo override wins, and reset returns to 
   await ui.unmount()
 })
 
+test('saving a rule keeps the ones another open session saved', async ($, on) => {
+  const stored: Record<string, unknown> = {}
+  await start($, on, ['app'], () => undefined, false, [], stored)
+  stored.rules = { '/w/other': { git: { discard: 'allow' } } }
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'tab-settings' })
+  await ui.press({ key: 'set:page:globalRules' })
+  await ui.press({ key: 'all:push:block' })
+
+  expect(stored.rules).toMatchObject({ '/w/other': { git: { discard: 'allow' } }, '*': { git: { push: 'block' } } })
+  await ui.unmount()
+})
+
 test('a branch Claude creates gets the prefix when branches are allowed', async ($, on) => {
   const calls: any[] = []
   await start($, on, ['app'], () => undefined, false, [], { rules: { '*': { branchPrefix: 'dev/*', git: { newBranch: 'allow' } } } }, calls)
@@ -499,6 +513,9 @@ test('a rewrite of unpushed commits runs without asking; one a remote has still 
   expect(JSON.stringify(amended)).not.toMatch(/gitsight/)
   expect(calls.at(-1)?.command).toBe('git add -A && git commit --amend --no-edit')
   expect(ran).toContain('-C /w/app rev-list --count -1 HEAD --not --remotes')
+
+  const chained = await $.tool.call({ tool: 'Bash', command: 'git commit -m x && git commit --amend --no-edit' })
+  expect(JSON.stringify(chained)).not.toMatch(/gitsight/)
 
   // A call before it could move HEAD, so the look taken beforehand doesn't count.
   const afterSwitch = await $.tool.call({ tool: 'Bash', command: 'git checkout dev && git commit --amend --no-edit' })

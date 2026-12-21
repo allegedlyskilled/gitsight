@@ -45,6 +45,8 @@ Each git action Claude takes is allowed, asked about, or blocked. The defaults:
 
 Rewriting history only asks when a remote has the commits involved: `commit --amend`, a soft or mixed `reset` and a plain `rebase <upstream>` run without asking while none of the commits they rewrite or drop is on a remote-tracking branch.
 
+A git command that is only mentioned, in a commit message, a heredoc or a search pattern, isn't checked. Unstaging a file, a dry-run `clean` and `--continue` run without asking.
+
 You can also make a repo read-only for Claude, protect branches so Claude has to branch off before editing, and set a branch prefix (`dev/`) that new branches get. Rules set for every repo apply unless a repo has its own. They're saved for every session, and a session that's already open picks up changes when it restarts.
 
 ## Save points
@@ -58,6 +60,7 @@ For working on gitsight itself. Turn on Local telemetry under Settings, General 
 - The first line, `telemetry.on`, has the plugin version, so you can tell a reload picked up your change. Each reload starts a new file, and the newest 10 are kept.
 - Hooks that run on every frame or keystroke, the 5-second look at the repos (`tick`), and git and gh commands get a line only when they fail. They are still counted. A non-zero exit from git is an answer, not a failure.
 - The file is rewritten every 5 seconds while there is something new. Its last line, `totals`, has each hook's and command's count, average and longest time in milliseconds, and its errors. A hook's time includes what it waited for, `next` among it.
+- `rule.ask` notes each time a rule stopped to ask you: the rule, the command's first word, and whether a background agent ran it.
 - Activity, under Settings, still lists the commands gitsight ran in this session with their output.
 
 ## Tests

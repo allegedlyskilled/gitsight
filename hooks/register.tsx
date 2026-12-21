@@ -670,7 +670,9 @@ function rulesOf(all: Record<string, RuleOverrides>, repo: string): RepoRules {
 }
 
 async function setRules($: $, key: string, patch: RuleOverrides | null) {
-  const all = await read($, rules)
+  // From the store, so a rule another open session saved is kept.
+  const saved = (await $.store.get('rules').catch(() => undefined)) as Record<string, RuleOverrides> | undefined
+  const all = saved ?? (await read($, rules))
   const { [key]: own, ...rest } = all
   const next = patch === null ? rest : { ...rest, [key]: { ...own, ...patch, git: { ...own?.git, ...patch.git } } }
   await update($, rules, () => next)
@@ -709,7 +711,8 @@ async function guard($: $, e: { tool: string; agentId?: string } & Record<string
   for (const call of gitCalls(command, await $.session.cwd())) {
     const group = groupOf(call.args)
     const wasAsSeen = isAsSeen
-    isAsSeen &&= ['add', 'status', 'diff', 'log', 'show'].includes(call.args[0] ?? '')
+    // A commit is on this list too: it only adds one no remote has.
+    isAsSeen &&= ['add', 'commit', 'status', 'diff', 'log', 'show', 'rev-parse', 'ls-files'].includes(call.args[0] ?? '')
     if (group === null) continue
     const repo = byPath(repoAt(paths, call.dir) ?? '')
     if (!repo) continue
@@ -751,6 +754,7 @@ async function guard($: $, e: { tool: string; agentId?: string } & Record<string
     if (rule === 'ask') {
       // Rewriting commits no remote has yet changes nobody else's history.
       if (group === 'history' && wasAsSeen && (await isUnpushed($, call.dir, call.args))) continue
+      note('rule.ask', { group, command: call.args[0], isThread: e.agentId !== undefined })
       const answer = await $.ui
         .ask(`Claude wants to run \`${what}\` in ${repo.name} (${name}). Allow it?`, ['Allow once', `Always allow ${name} in ${repo.name}`, 'Block'])
         .catch(() => 'Block')
