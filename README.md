@@ -1,4 +1,4 @@
-# gitsight
+# <img src=".claude-plugin/icon.svg" alt="" width="48" align="absmiddle"> gitsight
 
 A Claude Code mod for working in git repos alongside Claude. It adds a `/git` pane with your changes, history, branches and pull requests, and a band above the prompt with the current branch. It also lets you set what Claude may do in each repo, and it saves the working tree before every prompt, so you can review and roll back what Claude changed.
 
