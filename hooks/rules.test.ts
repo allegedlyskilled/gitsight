@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { gitCalls, groupOf, isBranchName, isProtected, newBranchName, repoAt, rewrittenRange, withPrefix } from './rules'
+import { gitCalls, groupOf, isBranchName, isCoveredBySave, isHeadLocal, isPlain, isProtected, newBranchName, repoAt, rewrittenRange, withPrefix } from './rules'
 
 test('finds the git calls in a shell command and the folder each runs in', () => {
   const calls = gitCalls('cd app && git add -A && git -C ../lib commit -m "x; y" | cat; FOO=1 git push', '/w')
@@ -64,6 +64,48 @@ test('sorts git calls into rule groups', () => {
   expect(g('add -A')).toBe(null)
   expect(g('stash drop')).toBe('discard')
   expect(g('stash')).toBe(null)
+})
+
+test('a reset that moves the branch asks whatever trails it', () => {
+  const g = (command: string) => gitCalls(command, '/w').map(c => groupOf(c.args))
+
+  for (const tail of ['', ' 2>&1 | tail -1', ' > /dev/null', ' >/dev/null 2>&1', ' &', ' # undo it', ' --']) {
+    expect(g(`git reset HEAD~1${tail}`)).toEqual(['history'])
+  }
+  expect(g('git reset \\\n  HEAD~1')).toEqual(['history'])
+  expect(g('git reset $(git rev-parse HEAD~1)')).toEqual(['history'])
+  expect(g('git commit -m "a > b" --amend')).toEqual(['history'])
+})
+
+test('a discard a save point covers, and the ones it does not', () => {
+  const s = (cmd: string) => isCoveredBySave(cmd.split(' '))
+
+  for (const cmd of ['restore a.ts', 'restore -SW .', 'restore --staged --worktree a.ts', 'checkout -- a.ts', 'checkout .', 'checkout -f', 'reset --hard', 'reset -q --hard HEAD', 'clean -fd', 'clean -f -d src']) {
+    expect([cmd, s(cmd)]).toEqual([cmd, true])
+  }
+  for (const cmd of ['clean -fdx', 'clean -fX', 'clean -ffd', 'clean -f -f', 'stash drop', 'stash clear', 'reset --hard HEAD~1', 'reset --hard origin/main', 'restore --source=dev .env', 'restore -s dev .env', 'checkout dev -- .env', 'checkout -f dev', 'switch -f dev', 'rebase main', 'push']) {
+    expect([cmd, s(cmd)]).toEqual([cmd, false])
+  }
+})
+
+test('calls that only move the branch they run on', () => {
+  const l = (cmd: string) => isHeadLocal(cmd.split(' '))
+
+  for (const cmd of ['commit --amend --no-edit', 'reset --hard HEAD~2', 'reset HEAD~1', 'rebase origin/main', 'merge main', 'cherry-pick abc', 'revert abc', 'clean -fdx', 'restore .', 'checkout -- a.ts']) {
+    expect([cmd, l(cmd)]).toEqual([cmd, true])
+  }
+  for (const cmd of ['rebase main topic', 'rebase --onto a b', 'rebase --update-refs main', 'filter-branch --all', 'filter-repo', 'stash drop', 'stash clear', 'push', 'switch -f dev', 'checkout -f dev', 'branch -D dev']) {
+    expect([cmd, l(cmd)]).toEqual([cmd, false])
+  }
+})
+
+test('a command is plain only when each git call surely runs in the folder it seems to', () => {
+  for (const cmd of ['git restore .', 'cd app && git restore . && git clean -fd', 'cd app\ngit reset --hard 2>&1 | tail -3', 'git -C app restore . >/dev/null', 'npm test; git checkout -- a.ts']) {
+    expect([cmd, isPlain(cmd)]).toEqual([cmd, true])
+  }
+  for (const cmd of ['cd $X && git restore .', '(cd app && git restore .)', 'cd app | git restore .', 'cd app || git restore .', 'test -d app && cd app; git restore .', 'for d in a; do cd $d; git restore .; done', 'cd; git restore .', 'cd - && git restore .', 'cd ~/app && git restore .', 'pushd app; git restore .', 'GIT_DIR=/x/.git git reset --hard', 'git --work-tree=/x restore .', 'git -c core.worktree=/x restore .', 'bash -c "git restore ."', 'cd app & git restore .']) {
+    expect([cmd, isPlain(cmd)]).toEqual([cmd, false])
+  }
 })
 
 test('the commits a history call rewrites, or null when it cannot tell', () => {

@@ -57,7 +57,7 @@ export type Tab = 'review' | 'changes' | 'graph' | 'branches' | 'settings'
 export type SettingsPage = 'general' | 'globalRules' | 'rules' | 'log'
 
 // Kept across sessions in $.store, mirrored in state for drawing.
-export type Prefs = { fetchMinutes: number; followClaude: boolean; showZeroSync: boolean; autoSave: boolean; telemetry: boolean }
+export type Prefs = { fetchMinutes: number; followClaude: boolean; showZeroSync: boolean; autoSave: boolean; telemetry: boolean; easeThreads: boolean }
 
 // What Claude may do in one repo; kept across sessions in $.store, keyed by the repo's path.
 export type GitGroup = 'commit' | 'newBranch' | 'push' | 'forcePush' | 'discard' | 'branch' | 'history'

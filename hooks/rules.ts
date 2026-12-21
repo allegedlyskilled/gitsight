@@ -102,8 +102,7 @@ export function groupOf(args: string[]): GitGroup | null {
       return has('--amend') ? 'history' : 'commit'
     case 'reset':
       if (has('--hard', '--merge', '--keep')) return 'discard'
-      // One name may be a ref; two are a ref and a path, which only unstages the path.
-      return rest.filter(a => !a.startsWith('-')).length === 1 && !rest.includes('--') ? 'history' : null
+      return movesBranch(rest) ? 'history' : null
     case 'clean':
       return (rest.includes('--') ? rest.slice(0, rest.indexOf('--')) : rest).some(a => a === '--dry-run' || /^-[a-z]*n[a-z]*$/i.test(a)) ? null : 'discard'
     case 'restore':
@@ -134,6 +133,58 @@ export function groupOf(args: string[]): GitGroup | null {
     default:
       return null
   }
+}
+
+// Whether a soft or mixed reset names a commit. One name may be a ref; two are a ref and a path,
+// which only unstages the path, unless the shell has yet to fill one of them in.
+function movesBranch(rest: readonly string[]): boolean {
+  const names = rest.filter(a => !a.startsWith('-'))
+  const dashes = rest.indexOf('--')
+  if (names.some(a => /[$`]/.test(a))) return true
+  return names.length === 1 && (dashes < 0 || dashes === rest.length - 1)
+}
+
+// A discard whose loss a save point of the working tree brings back. Left out, so they ask:
+// ignored files and nested repos (clean -x, -ff), stashes, files taken from another commit (they
+// can overwrite an ignored one), and anything that moves the branch.
+export function isCoveredBySave(args: readonly string[]): boolean {
+  const [sub, ...rest] = args
+  const dashes = rest.indexOf('--')
+  const flags = (dashes < 0 ? rest : rest.slice(0, dashes)).filter(a => a.startsWith('-'))
+  const first = rest.find(a => a === '--' || !a.startsWith('-'))
+  const only = (allowed: RegExp) => flags.every(f => allowed.test(f))
+  switch (sub) {
+    case 'restore':
+      return only(/^(-[SWq]+|--staged|--worktree|--quiet)$/)
+    case 'checkout':
+      return only(/^(-[fq]+|--force|--quiet)$/) && (first === undefined ? flags.length > 0 : first === '--' || first === '.')
+    case 'reset':
+      return flags.includes('--hard') && only(/^(--hard|-q|--quiet)$/) && dashes < 0 && rest.every(a => a.startsWith('-') || a === 'HEAD')
+    case 'clean':
+      return only(/^(-[fdq]+|--force|--quiet)$/) && flags.join('').replace('--force', 'f').split('f').length === 2
+    default:
+      return false
+  }
+}
+
+// A discard or history call that touches only the checkout it runs in and the branch checked out
+// there. Stashes and other branches belong to every worktree of the repo.
+export function isHeadLocal(args: readonly string[]): boolean {
+  const [sub = '', ...rest] = args
+  const names = rest.filter(a => !a.startsWith('-'))
+  if (sub === 'rebase') return names.length <= 1 && !rest.some(a => /^(--onto|--update-refs|--exec|-x|--root)/.test(a))
+  if (sub === 'checkout') return isCoveredBySave(args)
+  if (sub === 'commit') return rest.includes('--amend')
+  return ['reset', 'clean', 'restore', 'merge', 'cherry-pick', 'revert', 'am'].includes(sub)
+}
+
+// Whether each git call in a command surely runs, in the folder gitCalls gives it. Anything that
+// could move it elsewhere (a subshell, a loop, a variable, a cd that may be skipped) says no.
+export function isPlain(command: string): boolean {
+  if (OTHER_SHELL.test(command) || /[\\`$(){}]|\b(do|then|else|elif|pushd|popd|alias|function|case)\b|\bGIT_|--git-dir|--work-tree|\s-c\s/.test(command)) return false
+  if (/(^|[^&>])&(?![&>])/.test(command)) return false
+  const cds = command.match(/\bcd\b/g)?.length ?? 0
+  return cds === 0 || (cds === 1 && /^\s*cd\s+[^\s~-][^\s;&|]*\s*(&&|;|\n)/.test(command))
 }
 
 // The commits a history call rewrites or drops, as `git rev-list` arguments: an amend's HEAD,
@@ -193,7 +244,24 @@ export function repoAt(repos: readonly string[], path: string): string | undefin
 
 function tokens(segment: string): string[] {
   const out: string[] = []
-  for (const m of segment.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'|(\S+)/g)) out.push(m[1] ?? m[2] ?? m[3] ?? '')
+  let isTarget = false
+  for (const m of segment.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'|(\S+)/g)) {
+    const bare = m[3]
+    if (isTarget) {
+      isTarget = false
+      continue
+    }
+    // Not arguments: a comment, a line continuation, a trailing & and redirections.
+    if (bare?.startsWith('#')) break
+    if (bare === '\\' || bare === '&') continue
+    const redirect = bare === undefined ? null : /^(?:\d*|&)(?:>>?|<{1,3})(.*)$/.exec(bare)
+    if (redirect) {
+      isTarget = redirect[1] === ''
+      continue
+    }
+    out.push(m[1] ?? m[2] ?? bare ?? '')
+  }
+
   return out
 }
 

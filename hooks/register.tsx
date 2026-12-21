@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
 import type { PrList, PullRequest, Review, SavePoint, RuleOverrides, SettingsPage, GitGroup, Prefs, Repo, RepoRules, Rule, RunLog, Selection, Snapshot, Tab } from '../types'
-import { DEFAULT_RULES, GROUPS, gitCalls, groupOf, isBranchName, isProtected, newBranchName, repoAt, rewrittenRange, withPrefix } from './rules'
+import { DEFAULT_RULES, GROUPS, gitCalls, groupOf, isBranchName, isCoveredBySave, isHeadLocal, isPlain, isProtected, newBranchName, repoAt, rewrittenRange, withPrefix } from './rules'
 import { layout } from './editor'
 import { commitText, parsePrs, prStatus, wrapLines, GRAPH_FORMAT, fileCounts, fitLeft, isDirty, middle, parseGraph, parseStatus, sync, width, width as textWidth, wrappedRows } from './parse'
 import { enableTelemetry, flushTelemetry, note, span, startTelemetry, telemetryFile, timed } from './telemetry'
@@ -50,11 +50,14 @@ const log = atom({ plugin: 'gitsight', key: 'log' } as const, [] as RunLog[])
 // The sidebar body's own scroll: the pane is drawn exactly as tall as its window so the
 // header and the key-hint footer stay put, and the body between them scrolls by this.
 const bodyOffset = atom({ plugin: 'gitsight', key: 'bodyOffset' } as const, 0)
-const DEFAULTS: Prefs = { fetchMinutes: 3, followClaude: true, showZeroSync: true, autoSave: true, telemetry: false }
+const DEFAULTS: Prefs = { fetchMinutes: 3, followClaude: true, showZeroSync: true, autoSave: true, telemetry: false, easeThreads: true }
 // Save points kept per repo, under refs/gitsight/saves/<ms>: out of the stash, the graph and the
 // branch list. Older ones are deleted.
 const SAVE_KEEP = 20
 const SAVES = 'refs/gitsight/saves'
+// How the label of a save taken ahead of a thread's discard starts. These are counted apart, so a
+// busy thread can't push out the prompts' own save points.
+const THREAD_SAVE = 'thread: '
 const settings = atom({ plugin: 'gitsight', key: 'prefs' } as const, DEFAULTS)
 // The Settings page open, or null for the list of categories.
 const settingsPage = atom({ plugin: 'gitsight', key: 'settingsPage' } as const, null as SettingsPage | null)
@@ -328,7 +331,8 @@ async function must($: $, repo: string, args: string[], env: Record<string, stri
 // a copy of the index, so the person's staging is untouched and unchanged files are not rehashed.
 async function treeOf($: $, repo: string): Promise<string> {
   const dir = await must($, repo, ['rev-parse', '--absolute-git-dir'])
-  const env = { GIT_INDEX_FILE: `${dir}/gitsight-tree-index` }
+  // A name of its own each time: threads and the refresh may build one at the same moment.
+  const env = { GIT_INDEX_FILE: `${dir}/gitsight-tree-index-${Math.random().toString(36).slice(2)}` }
   try {
     const copied = await $.process.run(['cp', `${dir}/index`, env.GIT_INDEX_FILE])
     if (copied.exitCode !== 0) await must($, repo, ['read-tree', 'HEAD'], env)
@@ -372,17 +376,22 @@ async function savesOf($: $, repo: string): Promise<SavePoint[]> {
 }
 
 // Records the working tree before Claude runs: a commit of it on HEAD, under refs/gitsight/saves.
-// An unchanged tree on an unchanged HEAD is not saved again, unless `isForced`.
-async function savePoint($: $, repo: string, label: string, isForced = false) {
+// An unchanged tree on an unchanged HEAD is not saved again, unless `isForced`. False in a repo
+// with no commit yet, where nothing can be saved.
+async function savePoint($: $, repo: string, label: string, isForced = false): Promise<boolean> {
   const head = (await git($, repo, ['rev-parse', '--verify', '-q', 'HEAD'])).stdout.trim()
-  if (!head) return
+  if (!head) return false
   const tree = await treeOf($, repo)
   const saves = await savesOf($, repo)
-  if (!isForced && saves[0]?.tree === tree && saves[0]?.head === head) return
+  if (!isForced && saves[0]?.tree === tree && saves[0]?.head === head) return true
   const commit = await must($, repo, ['commit-tree', tree, '-p', head, '-m', `gitsight save: ${label}`])
   const at = Math.max(await $.clock.now(), (saves[0]?.at ?? 0) + 1)
-  await must($, repo, ['update-ref', `${SAVES}/${at}`, commit])
-  for (const old of saves.slice(SAVE_KEEP - 1)) await git($, repo, ['update-ref', '-d', old.ref])
+  // The empty old value: another save made in the same millisecond is never replaced.
+  await must($, repo, ['update-ref', `${SAVES}/${at}`, commit, ''])
+  const alike = saves.filter(s => s.label.startsWith(THREAD_SAVE) === label.startsWith(THREAD_SAVE))
+  for (const old of alike.slice(SAVE_KEEP - 1)) await git($, repo, ['update-ref', '-d', old.ref])
+
+  return true
 }
 
 // What changed in a repo since the save point Review compares against: the picked one, else the
@@ -675,6 +684,8 @@ async function setRules($: $, key: string, patch: RuleOverrides | null) {
   const all = saved ?? (await read($, rules))
   const { [key]: own, ...rest } = all
   const next = patch === null ? rest : { ...rest, [key]: { ...own, ...patch, git: { ...own?.git, ...patch.git } } }
+  // A rule set anew ends the session's answers to it.
+  for (const g of grants) if (patch === null || GROUPS.some(({ id }) => patch.git?.[id] && g.endsWith(`|${id}`))) grants.delete(g)
   await update($, rules, () => next)
   await $.store.set('rules', next)
 }
@@ -683,9 +694,94 @@ async function noteRule($: $, repo: string, argv: string, reason: string) {
   await record($, repo, { argv, exitCode: 1, stderr: reason })
 }
 
+// The answers that hold for the session, as `<who>|<repo>|<rule>`: who is a thread's id, `threads`
+// for all of them, or `all` for the main chat too.
+const grants = new Set<string>()
+// The rule prompt on screen, if any: the others wait for its answer.
+let asking: object | null = null
+
+// Asks the person about a call under an Ask rule, one prompt at a time; true lets it run. A call
+// that waited goes by the answer given meanwhile, when that covers it.
+async function isAllowed($: $, signal: AbortSignal, agentId: string | undefined, repo: Repo, group: GitGroup, command: string): Promise<boolean> {
+  const name = GROUPS.find(g => g.id === group)?.label ?? group
+  const mine = {}
+  let canWait = true
+  for (;;) {
+    const rule = rulesOf(await read($, rules), repo.path).git[group]
+    if (rule === 'block' || signal.aborted) return false
+    if (rule === 'allow' || ['all', ...(agentId === undefined ? [] : ['threads', agentId])].some(who => grants.has(`${who}|${repo.path}|${group}`))) return true
+    if (asking === null || !canWait) break
+    // A process, because a hook's time limit stands still only while an engine call is running.
+    canWait = await $.process.run(['sleep', '1'], { timeoutMs: 5000 }).then(r => r.exitCode === 0, () => false)
+  }
+  asking = mine
+  const release = () => {
+    if (asking === mine) asking = null
+  }
+  // A stopped thread must not keep the others waiting.
+  signal.addEventListener('abort', release, { once: true })
+  try {
+    note('rule.ask', { group, command: command.split(' ')[1], isThread: agentId !== undefined })
+    const who = agentId === undefined ? 'Claude' : `Thread "${await threadName($, agentId)}"`
+    const options = agentId === undefined
+      ? ['Allow once', 'Allow for this session', `Always allow ${name} in ${repo.name}`, 'Block']
+      : ['Allow once', 'Allow for this thread', 'Allow for all threads this session', 'Block']
+    const answer = await $.ui.ask(`${who} wants to run \`${command}\` in ${repo.name} (${name}). Allow it?`, options).catch(() => 'Block')
+    const at = options.indexOf(answer)
+    if (at < 0 || at === 3) return false
+    if (at === 2 && agentId === undefined) await setRules($, repo.path, { git: { [group]: 'allow' } })
+    else if (at > 0) grants.add(`${agentId === undefined ? 'all' : at === 1 ? agentId : 'threads'}|${repo.path}|${group}`)
+    return true
+  } finally {
+    release()
+  }
+}
+
+async function threadName($: $, agentId: string): Promise<string> {
+  const agent = (await $.agent.list().catch(() => [])).find(a => a.id === agentId)
+  return (agent?.description ?? '').replace(/\s+/g, ' ').trim().slice(0, 50) || 'unnamed'
+}
+
+const topOf = ($: $, dir: string) => must($, dir, ['rev-parse', '--show-toplevel'])
+
+// The worktree Claude Code made for this thread, while a branch no older than the thread is
+// checked out in it (or none): nothing done there reaches the person's files or branches. Null
+// for any other thread, and whenever git can't say.
+async function ownWorktree($: $, agentId: string | undefined): Promise<string | null> {
+  if (agentId === undefined) return null
+  try {
+    const agent = (await $.agent.list()).find(a => a.id === agentId)
+    if (!agent?.cwd.includes('/.claude/worktrees/')) return null
+    const top = await topOf($, agent.cwd)
+    // A session started in a worktree lists it as a repo: that one is the person's.
+    if (!top.includes('/.claude/worktrees/') || (await read($, snap)).repos.some(r => r.path === top)) return null
+    const head = await git($, top, ['symbolic-ref', '-q', 'HEAD'])
+    if (head.exitCode === 1) return top
+    const moves = await must($, top, ['log', '-g', '--date=unix', '--format=%gd', head.stdout.trim()])
+    const madeAt = Number(/@\{(\d+)\}$/.exec(moves.split('\n').at(-1) ?? '')?.[1]) * 1000
+    // The worktree is made just before the thread starts.
+    return madeAt >= agent.startTime - 60_000 ? top : null
+  } catch {
+    return null
+  }
+}
+
+// A save point of the repo ahead of a thread's discard. False when it isn't surely saved: another
+// checkout than the one the pane shows, no commit yet, or git failing.
+async function isSavedFirst($: $, repo: Repo, dir: string, command: string): Promise<boolean> {
+  try {
+    if ((await topOf($, dir)) !== (await topOf($, repo.path))) return false
+    if (!(await savePoint($, repo.path, `${THREAD_SAVE}before ${command}`))) return false
+    await record($, repo.path, { argv: `saved, then a thread ran: ${command}`, exitCode: 0, stderr: '' })
+    return true
+  } catch {
+    return false
+  }
+}
+
 // Checks one of Claude's tool calls against the rules of the repo it touches; answers the
 // reason to refuse it, or null to let it run.
-async function guard($: $, e: { tool: string; agentId?: string } & Record<string, unknown>): Promise<string | { command: string } | null> {
+async function guard($: $, e: { tool: string; agentId?: string } & Record<string, unknown>, signal: AbortSignal): Promise<string | { command: string } | null> {
   const { repos } = await read($, snap)
   const paths = repos.map(r => r.path)
   const all = await read($, rules)
@@ -697,7 +793,9 @@ async function guard($: $, e: { tool: string; agentId?: string } & Record<string
     if (!repo) return null
     const r = rulesOf(all, repo.path)
     if (!r.isWritable) return `gitsight: ${repo.name} is read-only for Claude (its repo scope). Ask the person before working there.`
-    if (isProtected(r.protected, repo.branch)) {
+    // `repo.branch` is the main checkout's: a thread's own worktree is on a branch of its own.
+    const own = isProtected(r.protected, repo.branch) ? await ownWorktree($, e.agentId) : null
+    if (isProtected(r.protected, repo.branch) && !(own && file.startsWith(`${own}/`))) {
       return `gitsight: ${repo.name} is on protected branch ${repo.branch}. Create a branch first (git switch -c <topic>), then edit.`
     }
     return null
@@ -708,23 +806,28 @@ async function guard($: $, e: { tool: string; agentId?: string } & Record<string
   // The repo is looked at before the command runs: true while no earlier git call in it could
   // have moved HEAD or a remote ref.
   let isAsSeen = true
+  // True while no earlier git call could have changed which branch is checked out.
+  let isOnBranch = true
+  const isEased = e.agentId !== undefined && (await read($, settings)).easeThreads && isPlain(command)
   for (const call of gitCalls(command, await $.session.cwd())) {
     const group = groupOf(call.args)
     const wasAsSeen = isAsSeen
+    const wasOnBranch = isOnBranch
     // A commit is on this list too: it only adds one no remote has.
-    isAsSeen &&= ['add', 'commit', 'status', 'diff', 'log', 'show', 'rev-parse', 'ls-files'].includes(call.args[0] ?? '')
+    isAsSeen &&= ['add', 'commit', 'status', 'diff', 'log', 'show', 'rev-parse', 'ls-files'].includes(call.args[0] ?? '') || isCoveredBySave(call.args)
+    isOnBranch &&= isAsSeen || ['commit', 'fetch', 'merge', 'cherry-pick', 'revert', 'reset', 'clean', 'stash', 'add', 'status', 'diff', 'log', 'show'].includes(call.args[0] ?? '')
     if (group === null) continue
     const repo = byPath(repoAt(paths, call.dir) ?? '')
     if (!repo) continue
     const r = rulesOf(all, repo.path)
     const what = `git ${call.args.join(' ')}`.slice(0, 120)
     if (!r.isWritable) return refuse($, repo.path, what, `gitsight: ${repo.name} is read-only for Claude (its repo scope).`)
-    if (group === 'commit' && isProtected(r.protected, repo.branch)) {
+    const isOwn = async () => wasOnBranch && isPlain(command) && (await topOf($, call.dir).catch(() => '')) === (await ownWorktree($, e.agentId))
+    if (group === 'commit' && isProtected(r.protected, repo.branch) && !(await isOwn())) {
       return refuse($, repo.path, what, `gitsight: ${repo.name} is on protected branch ${repo.branch}; commit on a branch of your own.`)
     }
     const rule: Rule = r.git[group]
-    const name = GROUPS.find(g => g.id === group)?.label ?? group
-    if (rule === 'block') return refuse($, repo.path, what, `gitsight: "${name}" is blocked for Claude in ${repo.name}. Ask the person to run it.`)
+    if (rule === 'block') return refuse($, repo.path, what, `gitsight: "${GROUPS.find(g => g.id === group)?.label ?? group}" is blocked for Claude in ${repo.name}. Ask the person to run it.`)
     const branch = group === 'newBranch' ? newBranchName(call.args) : null
     if (branch !== null) {
       // The prefix applies whatever the rule; Ask lets the person name the branch.
@@ -754,12 +857,9 @@ async function guard($: $, e: { tool: string; agentId?: string } & Record<string
     if (rule === 'ask') {
       // Rewriting commits no remote has yet changes nobody else's history.
       if (group === 'history' && wasAsSeen && (await isUnpushed($, call.dir, call.args))) continue
-      note('rule.ask', { group, command: call.args[0], isThread: e.agentId !== undefined })
-      const answer = await $.ui
-        .ask(`Claude wants to run \`${what}\` in ${repo.name} (${name}). Allow it?`, ['Allow once', `Always allow ${name} in ${repo.name}`, 'Block'])
-        .catch(() => 'Block')
-      if (answer.startsWith('Always')) await setRules($, repo.path, { git: { [group]: 'allow' } })
-      else if (answer !== 'Allow once') return refuse($, repo.path, what, `gitsight: the person declined ${what} in ${repo.name}.`)
+      if (isEased && isHeadLocal(call.args) && (await isOwn())) continue
+      if (isEased && wasAsSeen && isCoveredBySave(call.args) && (await isSavedFirst($, repo, call.dir, what))) continue
+      if (!(await isAllowed($, signal, e.agentId, repo, group, what))) return refuse($, repo.path, what, `gitsight: the person declined ${what} in ${repo.name}.`)
     }
   }
 
@@ -1084,7 +1184,7 @@ export const register: Register = on => {
   on('tool.call', ($, e, next) =>
     span('tool.call', async () => {
       // Subagents and the main loop alike: the rules are about the repo, not who asks.
-      const verdict = await guard($, e as unknown as { tool: string } & Record<string, unknown>)
+      const verdict = await guard($, e as unknown as { tool: string } & Record<string, unknown>, next.signal)
       if (typeof verdict === 'string') return { deny: verdict }
       if (verdict !== null && e.tool === 'Bash') return next({ ...e, command: verdict.command })
       const path =
@@ -1693,6 +1793,14 @@ export const register: Register = on => {
             [
               choice('set:auto:on', 'On', prefs.autoSave, () => setSetting($, { autoSave: true })),
               choice('set:auto:off', 'Off', !prefs.autoSave, () => setSetting($, { autoSave: false })),
+            ],
+          )}
+          {setting(
+            'Fewer prompts from threads',
+            'Background threads only: a discard is saved first and runs, and a thread in a worktree of its own may discard and rewrite there. Off: they ask like the main chat.',
+            [
+              choice('set:ease:on', 'On', prefs.easeThreads, () => setSetting($, { easeThreads: true })),
+              choice('set:ease:off', 'Off', !prefs.easeThreads, () => setSetting($, { easeThreads: false })),
             ],
           )}
           {setting(

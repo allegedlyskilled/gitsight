@@ -171,7 +171,7 @@ test('a turn records a save point of every repo before it runs, and keeps the ne
   await $.turn.start({ text: 'fix the login bug\nand more', turnId: 't1' } as any)
 
   expect(ran).toContain('commit-tree tree1 -p head1 -m gitsight save: fix the login bug')
-  expect(ran.some(a => /^update-ref refs\/gitsight\/saves\/\d+ save1$/.test(a))).toBe(true)
+  expect(ran.some(a => /^update-ref refs\/gitsight\/saves\/\d+ save1 $/.test(a))).toBe(true)
   expect(ran.filter(a => a.startsWith('update-ref -d'))).toEqual(['update-ref -d refs/gitsight/saves/81'])
   expect(ran.some(a => a.startsWith('stash'))).toBe(false)
 })
@@ -298,7 +298,7 @@ test('Settings saves a choice for every session', async ($, on) => {
   await ui.press({ key: 'set:page:general' })
   await ui.press({ key: 'set:zero:off' })
 
-  expect(saved.at(-1)).toEqual({ fetchMinutes: 3, followClaude: true, showZeroSync: false, autoSave: true, telemetry: false })
+  expect(saved.at(-1)).toEqual({ fetchMinutes: 3, followClaude: true, showZeroSync: false, autoSave: true, telemetry: false, easeThreads: true })
   expect((await ui.find({ key: 'set:zero:off' }))?.text).toMatch(/● Off/)
   await ui.unmount()
 })
@@ -525,6 +525,139 @@ test('a rewrite of unpushed commits runs without asking; one a remote has still 
   const reset = await $.tool.call({ tool: 'Bash', command: 'git reset --soft HEAD~1' })
   expect(JSON.stringify(reset)).toMatch(/declined/)
   expect(ran).toContain('-C /w/app rev-list --count HEAD~1..HEAD --not --remotes')
+})
+
+// Threads t1 and t2 in the shared folder and w1 in a worktree of its own; `answers` are given to
+// the prompts in turn (none left: Block), and `asked` collects each prompt's question and options.
+function threads(on: any, answers: string[], more: { branchMadeAt?: number; isSaveBroken?: boolean } = {}) {
+  const asked: { question: string; options: string[] }[] = []
+  const git: string[] = []
+  const OWN = '/w/app/.claude/worktrees/agent-w1'
+  on('agent.list', () => ({
+    value: [
+      { id: 't1', description: 'Fix the login form', cwd: '/w/app', startTime: 1_000_000 },
+      { id: 't2', description: 'Add a dark theme', cwd: '/w/app', startTime: 1_000_000 },
+      { id: 'w1', description: 'Port the parser', cwd: OWN, startTime: 1_000_000 },
+    ],
+  }))
+  on('tool.call', { tool: 'AskUserQuestion' }, (_: unknown, e: any) => {
+    const q = e.questions[0]
+    asked.push({ question: q.question, options: q.options.map((o: any) => o.label) })
+    return { result: { questions: e.questions, answers: { [q.question]: answers.shift() ?? 'Block' } } }
+  })
+  const run: Run = argv => {
+    if (argv[0] !== 'git') return undefined
+    git.push(argv.slice(2).join(' '))
+    const [sub, at] = [argv[3], argv[2]!]
+    if (sub === 'rev-parse' && argv[4] === '--show-toplevel') return { exitCode: 0, stdout: `${at.startsWith(OWN) ? OWN : at.startsWith('/w/app') ? '/w/app' : at}\n` }
+    if (sub === 'rev-parse' && argv[4] === '--absolute-git-dir') return { exitCode: 0, stdout: '/w/app/.git\n' }
+    if (sub === 'rev-parse') return { exitCode: 0, stdout: 'head1\n' }
+    if (sub === 'symbolic-ref') return { exitCode: 0, stdout: 'refs/heads/topic\n' }
+    if (sub === 'log' && argv[4] === '-g') return { exitCode: 0, stdout: `topic@{2000}\ntopic@{${more.branchMadeAt ?? 995}}\n` }
+    if (sub === 'write-tree') return more.isSaveBroken ? { exitCode: 1, stdout: '' } : { exitCode: 0, stdout: 'tree1\n' }
+    if (sub === 'commit-tree') return { exitCode: 0, stdout: 'save1\n' }
+    if (sub === 'rev-list') return { exitCode: 0, stdout: argv.includes('--not') ? '0\n' : '1\n' }
+    return undefined
+  }
+  const bash = async ($: any, agentId: string | undefined, command: string) =>
+    JSON.stringify(await $.tool.call({ tool: 'Bash', command, ...(agentId ? { agentId } : {}) }))
+  return { asked, git, run, bash, OWN }
+}
+
+test('one answer covers a thread, or every thread, for that rule and repo', async ($, on) => {
+  const t = threads(on, ['Allow for this thread', 'Allow for all threads this session'])
+  await start($, on, ['app'], t.run)
+  expect(await t.bash($, 't1', 'git push')).not.toMatch(/gitsight/)
+  expect(t.asked[0]).toEqual({
+    question: 'Thread "Fix the login form" wants to run `git push` in app (Push). Allow it?',
+    options: ['Allow once', 'Allow for this thread', 'Allow for all threads this session', 'Block'],
+  })
+  expect(await t.bash($, 't1', 'git push')).not.toMatch(/gitsight/)
+  expect(t.asked).toHaveLength(1)
+
+  expect(await t.bash($, 't2', 'git push')).not.toMatch(/gitsight/)
+  expect(t.asked).toHaveLength(2)
+  expect(await t.bash($, 'w1', 'git push')).not.toMatch(/gitsight/)
+  expect(t.asked).toHaveLength(2)
+
+  // Neither another rule nor the main chat is covered.
+  expect(await t.bash($, 't1', 'git merge dev')).toMatch(/declined/)
+  expect(await t.bash($, undefined, 'git push')).toMatch(/declined/)
+  expect(t.asked.at(-1)).toEqual({
+    question: 'Claude wants to run `git push` in app (Push). Allow it?',
+    options: ['Allow once', 'Allow for this session', 'Always allow Push in app', 'Block'],
+  })
+})
+
+test('threads that ask at once wait their turn, and one answer lets them all go', async ($, on) => {
+  const t = threads(on, ['Allow for all threads this session'])
+  await start($, on, ['app'], t.run)
+  const all = await Promise.all(['t1', 't2', 'w1'].map(id => t.bash($, id, 'git push')))
+  expect(all.join()).not.toMatch(/gitsight/)
+  expect(t.asked).toHaveLength(1)
+})
+
+test('changing a rule ends the answers given for it', async ($, on) => {
+  const t = threads(on, ['Allow for all threads this session'])
+  await start($, on, ['app'], t.run)
+  await t.bash($, 't1', 'git push')
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'tab-settings' })
+  await ui.press({ key: 'set:page:globalRules' })
+  await ui.press({ key: 'all:push:ask' })
+  await ui.unmount()
+  expect(await t.bash($, 't1', 'git push')).toMatch(/declined/)
+  expect(t.asked).toHaveLength(2)
+})
+
+test('a thread’s discard is saved first and runs without asking', async ($, on) => {
+  const t = threads(on, [])
+  await start($, on, ['app'], t.run)
+  expect(await t.bash($, 't1', 'git checkout -- . && git clean -fd')).not.toMatch(/gitsight/)
+  expect(t.asked).toHaveLength(0)
+  expect(t.git.some(a => a.startsWith('/w/app commit-tree tree1 -p head1 -m gitsight save: thread: '))).toBe(true)
+
+  // The main chat still asks, and so does what a save point can't bring back.
+  expect(await t.bash($, undefined, 'git checkout -- .')).toMatch(/declined/)
+  expect(await t.bash($, 't1', 'git clean -fdx')).toMatch(/declined/)
+  expect(await t.bash($, 't1', 'git stash drop')).toMatch(/declined/)
+  expect(await t.bash($, 't1', 'git stash pop && git reset --hard')).toMatch(/declined/)
+  expect(await t.bash($, 't1', 'cd $X && git restore .')).toMatch(/declined/)
+})
+
+test('a discard asks when the save fails', async ($, on) => {
+  const t = threads(on, [], { isSaveBroken: true })
+  await start($, on, ['app'], t.run)
+  expect(await t.bash($, 't1', 'git restore .')).toMatch(/declined/)
+})
+
+test('a thread in a worktree of its own rewrites and discards there without asking; a push still asks', async ($, on) => {
+  const t = threads(on, [])
+  await start($, on, ['app'], t.run)
+  for (const cmd of ['git commit --amend --no-edit', 'git fetch && git rebase origin/main', 'git clean -fdx', 'git reset --hard HEAD~2']) {
+    expect(await t.bash($, 'w1', `cd ${t.OWN} && ${cmd}`)).not.toMatch(/gitsight/)
+  }
+  expect(t.asked).toHaveLength(0)
+  expect(t.git.some(a => a.includes('commit-tree'))).toBe(false)
+
+  expect(await t.bash($, 'w1', `cd ${t.OWN} && git push`)).toMatch(/declined/)
+  expect(await t.bash($, 'w1', `cd ${t.OWN} && git switch dev && git reset --hard HEAD~1`)).toMatch(/declined/)
+  // Another folder is not its own, and another thread has no claim on this one.
+  expect(await t.bash($, 'w1', 'git merge dev')).toMatch(/declined/)
+  expect(await t.bash($, 't1', `cd ${t.OWN} && git merge dev`)).toMatch(/declined/)
+})
+
+test('on a branch older than the thread, its worktree asks as anywhere else', async ($, on) => {
+  const t = threads(on, [], { branchMadeAt: 5 })
+  await start($, on, ['app'], t.run)
+  expect(await t.bash($, 'w1', `cd ${t.OWN} && git merge dev`)).toMatch(/declined/)
+})
+
+test('with fewer prompts off, a thread’s discards and its own worktree ask', async ($, on) => {
+  const t = threads(on, [])
+  await start($, on, ['app'], t.run, false, [], { settings: { easeThreads: false } })
+  expect(await t.bash($, 't1', 'git restore .')).toMatch(/declined/)
+  expect(await t.bash($, 'w1', `cd ${t.OWN} && git merge dev`)).toMatch(/declined/)
 })
 
 test('seated above the prompt, the pane offers full screen; docked, it does not', async ($, on) => {

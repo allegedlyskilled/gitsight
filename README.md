@@ -47,11 +47,24 @@ Rewriting history only asks when a remote has the commits involved: `commit --am
 
 A git command that is only mentioned, in a commit message, a heredoc or a search pattern, isn't checked. Unstaging a file, a dry-run `clean` and `--continue` run without asking.
 
+### Background threads
+
+A prompt from a background agent names it, and can be answered for more than one command: **Allow for this thread**, or **Allow for all threads this session**. Either holds for that rule in that repo until the session ends or you change the rule. Prompts show one at a time, and the ones waiting go by your answer when it covers them. In the main chat the choice is **Allow for this session**, which covers threads too, or always.
+
+Two things threads do run without asking when their rule is Ask:
+
+- **Discards that can be undone.** gitsight takes a save point of the files, then lets the command run, so Review can roll it back. It covers `restore`, `checkout -- <path>`, `reset --hard` and `clean`. It still asks when a save point wouldn't bring everything back: ignored files, stashes, files taken from another commit, a reset to another commit, or a save that failed.
+- **Anything local in a thread's own worktree.** In a worktree Claude Code made for that thread, on a branch made for it, the thread may discard, amend, rebase and merge. Pushing, dropping a stash and work on any other branch still ask.
+
+A command gitsight can't read for certain, such as one with a subshell, a loop or a variable, asks. **Allow** and **Block** rules work the same for threads as for the main chat. To have threads ask every time, turn off Fewer prompts from threads under Settings, General.
+
+### Other limits
+
 You can also make a repo read-only for Claude, protect branches so Claude has to branch off before editing, and set a branch prefix (`dev/`) that new branches get. Rules set for every repo apply unless a repo has its own. They're saved for every session, and a session that's already open picks up changes when it restarts.
 
 ## Save points
 
-Before each prompt, including queued ones, gitsight records the working tree of every repo as a save point. Untracked files are included; ignored ones aren't. Save points are kept as `refs/gitsight/saves/*`, out of your branches, stash and graph, and only the last 20 per repo are kept. A rollback saves the current files first, so it can be undone from Review too. Save points can be turned off in Settings.
+Before each prompt, including queued ones, gitsight records the working tree of every repo as a save point. Untracked files are included; ignored ones aren't. Save points are kept as `refs/gitsight/saves/*`, out of your branches, stash and graph, and only the last 20 per repo are kept, plus the last 20 taken before a thread's discard. A rollback saves the current files first, so it can be undone from Review too. Save points can be turned off in Settings.
 
 ## Local telemetry
 
