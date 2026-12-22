@@ -1118,7 +1118,8 @@ export const register: Register = on => {
         else await $.ui.close({ id: PANE })
         return {}
       }
-      if (e.key === 'pageup' || e.key === 'pagedown') {
+      // Nothing of ours to scroll (it all fits, or the app scrolls the pane itself): the key goes on.
+      if ((e.key === 'pageup' || e.key === 'pagedown') && maxOffset > 0) {
         await update($, bodyOffset, at => Math.min(maxOffset, Math.max(0, at + (e.key === 'pagedown' ? viewRows - 1 : 1 - viewRows))))
         return {}
       }
@@ -1226,7 +1227,10 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'AbovePrompt' }, ($, e, next) =>
     span('ui.render AbovePrompt', async () => {
-      terminalColumns = e.props.bodyColumns
+      const isTerminal = e.surface === 'terminal'
+      if (isTerminal) terminalColumns = e.props.bodyColumns
+      // The apps dock the pane at any width; only a narrow terminal needs the whole window.
+      const open = (at: Tab, one?: Repo) => openGit($, at, one, isTerminal && e.props.bodyColumns < DOCK_COLUMNS)
       const data = await read($, snap)
       if (e.props.hasSurvey || data.repos.length === 0) return next(e)
       const { Box, Button, Text } = $.ui.resolve(e)
@@ -1246,13 +1250,13 @@ export const register: Register = on => {
       if (ownPrs.length > 0) {
         const first = ownPrs[0]!
         const mark = { pass: ' ✓', fail: ' ✗', pending: ' ◌', none: '' }[first.checks]
-        actions.push({ key: 'pr', label: `#${first.number}${mark}${ownPrs.length > 1 ? ` +${ownPrs.length - 1}` : ''}`, press: () => openGit($, 'branches', repo) })
+        actions.push({ key: 'pr', label: `#${first.number}${mark}${ownPrs.length > 1 ? ` +${ownPrs.length - 1}` : ''}`, press: () => open('branches', repo) })
       }
       const toReview = data.review?.repo === repo.path ? data.review.files.length : 0
-      if (toReview > 0) actions.push({ key: 'review', label: `Review ${toReview}`, press: () => openGit($, 'review', repo) })
+      if (toReview > 0) actions.push({ key: 'review', label: `Review ${toReview}`, press: () => open('review', repo) })
       if (isDirty(repo)) {
         actions.push({ key: 'snapshot', label: 'Snapshot', press: () => snapshot($, repo) })
-        actions.push({ key: 'commit', label: 'Commit', press: () => openGit($, 'changes', repo) })
+        actions.push({ key: 'commit', label: 'Commit', press: () => open('changes', repo) })
       }
       if (repo.upstream === null && !repo.branch.startsWith('HEAD')) {
         actions.push({ key: 'publish', label: 'Publish', press: () => syncRepo($, repo) })
@@ -1263,7 +1267,7 @@ export const register: Register = on => {
       }
       if (others.length > 0) {
         const label = `+${others.length} repo${others.length > 1 ? 's' : ''}${othersDirty > 0 ? ` · ${othersDirty} dirty` : ''}`
-        actions.push({ key: 'repos', label, press: () => openGit($, 'changes') })
+        actions.push({ key: 'repos', label, press: () => open('changes') })
       }
 
       // The buttons keep their width; the left side gives way (see fitLeft).
@@ -1276,11 +1280,13 @@ export const register: Register = on => {
       const left = fitLeft(repo.name, repo.branch, syncText, fileCounts(repo), e.props.bodyColumns - right - 2 - (limit ? limit.length + 2 : 0))
       // A rule fills whatever width the band lays this row out at: an over-long line wraps and
       // the one-row box hides the rest, so the edge always matches the rows around it.
-      const rule = (
+      // The apps frame each band themselves, in a font whose dashes don't fit a count of columns.
+      const rule = isTerminal && (
         <Box height={1} overflow="hidden">
           <Text dimColor>{'─'.repeat(e.props.bodyColumns + 10)}</Text>
         </Box>
       )
+      const dot = <Text dimColor>{isTerminal ? '  ·  ' : '·'}</Text>
 
       // Always one line, whatever the number of repos: the full list lives in the sidebar.
       // Bands stack with no gap between plugins, so dim rules set this one apart.
@@ -1291,31 +1297,27 @@ export const register: Register = on => {
             {/* Each value is its own button: name opens the sidebar on this repo, the branch opens
                 Branches, ⇣⇡ syncs (publishes, pulls then pushes, or fetches when in step), the
                 counts open Changes. */}
-            <Box>
-              <Button key="name" plain onPress={() => openGit($, 'changes', repo)}>
+            <Box gap={isTerminal ? 0 : 1}>
+              <Button key="name" plain onPress={() => open('changes', repo)}>
                 <Text bold>{`▣ ${repo.name}`}</Text>
               </Button>
-              <Text dimColor>{'  ·  '}</Text>
-              <Button key="branch" plain onPress={() => openGit($, 'branches', repo)}>
+              {dot}
+              <Button key="branch" plain onPress={() => open('branches', repo)}>
                 {left.branch}
               </Button>
-              {limit ? <Text color="warning">{`  ${limit}`}</Text> : ''}
-              {left.sync ? <Text dimColor>{'  ·  '}</Text> : ''}
+              {limit ? <Text color="warning">{isTerminal ? `  ${limit}` : limit}</Text> : null}
+              {left.sync ? dot : null}
               {left.sync ? (
                 <Button key="sync" plain dimColor={isStale || repo.ahead + repo.behind === 0} onPress={() => syncRepo($, repo)}>
                   {left.sync}
                 </Button>
-              ) : (
-                ''
-              )}
-              {left.counts ? <Text dimColor>{'  ·  '}</Text> : ''}
+              ) : null}
+              {left.counts ? dot : null}
               {left.counts ? (
-                <Button key="counts" plain onPress={() => openGit($, 'changes', repo)}>
+                <Button key="counts" plain onPress={() => open('changes', repo)}>
                   {left.counts}
                 </Button>
-              ) : (
-                ''
-              )}
+              ) : null}
             </Box>
             <Box gap={2}>
               {actions.map(a => (
@@ -1330,17 +1332,21 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, ($, e) =>
     span(`ui.render Pane ${PANE}`, async () => {
-      // Full, then inline with nothing asking the person: they pressed Esc (the surface keeps that
-      // key to leave full screen), so the pane closes rather than shrinking. A dialog that pushes
-      // it inline covers the prompt, and then it stays.
-      if (seat === 'full' && e.props.placement === 'inline') {
-        hasLeftFull = true
-        if (!e.props.isPromptCovered) void $.ui.close({ id: PANE }).catch(() => undefined)
+      // The apps seat, frame and scroll the pane themselves: everything seat-related is the terminal's.
+      const isTerminal = e.surface === 'terminal'
+      if (isTerminal) {
+        // Full, then inline with nothing asking the person: they pressed Esc (the surface keeps that
+        // key to leave full screen), so the pane closes rather than shrinking. A dialog that pushes
+        // it inline covers the prompt, and then it stays.
+        if (seat === 'full' && e.props.placement === 'inline') {
+          hasLeftFull = true
+          if (!e.props.isPromptCovered) void $.ui.close({ id: PANE }).catch(() => undefined)
+        }
+        // Docked, then inline: the window got too narrow to dock. Close rather than squeeze it above
+        // the prompt; /git or a band button reopens it full screen.
+        if (seat === 'dock' && e.props.placement === 'inline') void $.ui.close({ id: PANE }).catch(() => undefined)
+        seat = e.props.placement
       }
-      // Docked, then inline: the window got too narrow to dock. Close rather than squeeze it above
-      // the prompt; /git or a band button reopens it full screen.
-      if (seat === 'dock' && e.props.placement === 'inline') void $.ui.close({ id: PANE }).catch(() => undefined)
-      seat = e.props.placement
       const data = await read($, snap)
       const s = await read($, sel)
       const repo = data.repos.find(one => one.path === s.repo) ?? data.repos[0]
@@ -1351,7 +1357,7 @@ export const register: Register = on => {
       if (!repo) return <Text dimColor>No git repositories in this folder.</Text>
       const width = e.props.bodyColumns
       // Same dim rule as the band's, so every line in the view matches.
-      const rule = (
+      const rule = isTerminal && (
         <Box height={1} overflow="hidden">
           <Text dimColor>{'─'.repeat(width + 10)}</Text>
         </Box>
@@ -1375,6 +1381,8 @@ export const register: Register = on => {
         ? Math.min(15, Math.max(3, layout(draft, textCols - 1).length + 2))
         : Math.min(14, Math.max(3, shownDraft.split('\n').length + (isEditing ? 1 : 0)))
       const inner = Math.max(20, width - 4)
+      // Off the terminal a count of columns misses the edge, so rows take the pane's own width.
+      const fillWidth = isTerminal ? inner : '100%'
       const blank = <Text> </Text>
       const heading = (title: string) => <Text bold>{title}</Text>
       // A section title: small caps label and a rule to the edge, so it can't be mistaken for an entry.
@@ -1385,8 +1393,10 @@ export const register: Register = on => {
 
         return (
           <Box flexDirection="column">
-            <Box width={inner} gap={1}>
-              <Text dimColor wrap="truncate-end">{`${title.toUpperCase()} ${'─'.repeat(Math.max(0, inner - title.length - 1 - actionCols))}`}</Text>
+            <Box width={fillWidth} gap={1} justifyContent="space-between">
+              <Text dimColor wrap="truncate-end">
+                {isTerminal ? `${title.toUpperCase()} ${'─'.repeat(Math.max(0, inner - title.length - 1 - actionCols))}` : title.toUpperCase()}
+              </Text>
               {actions.length > 0 && (
                 <Box gap={2}>
                   {actions.map(a => (
@@ -1400,14 +1410,14 @@ export const register: Register = on => {
         )
       }
       const diffHeading = (title: string) => (
-        <Box width={inner} justifyContent="space-between">
+        <Box width={fillWidth} justifyContent="space-between">
           <Text bold wrap="truncate-end">{title}</Text>
           <Button key="close-diff" label="✕ Close diff" plain dimColor onPress={() => select($, { file: null })} />
         </Box>
       )
       // A list's title with its whole-list action at the right, over the rows' own [+]/[−].
       const listHeading = (title: string, key: string, label: string, press: () => unknown) => (
-        <Box key={`row-${key}`} width={inner} justifyContent="space-between">
+        <Box key={`row-${key}`} width={fillWidth} justifyContent="space-between">
           <Text bold>{title}</Text>
           <Button key={key} label={label} plain dimColor onPress={press} />
         </Box>
@@ -1418,7 +1428,7 @@ export const register: Register = on => {
         const key = `${isStaged ? 's' : 'c'}:${f.path}`
 
         return (
-          <Box key={`row-${key}`} width={inner} justifyContent="space-between">
+          <Box key={`row-${key}`} width={fillWidth} justifyContent="space-between">
             <Button key={key} plain onPress={() => select($, { file: f.path, isStaged })}>
               <Text color={isPicked ? 'permission' : undefined}>{isPicked ? '❯ ' : '  '}</Text>
               <Text color={codeColor(f.code)}>{f.code}</Text>
@@ -1455,27 +1465,30 @@ export const register: Register = on => {
       const changes = (
         <Box flexDirection="column">
           {/* Same key either way, so the focus ring moving onto it swaps in the field. */}
-          <Box borderStyle="round" borderDimColor={!isEditing} borderColor={isEditing ? 'permission' : undefined} width={inner} paddingX={1} flexDirection="column">
+          <Box borderStyle="round" borderDimColor={!isEditing} borderColor={isEditing ? 'permission' : undefined} width={fillWidth} paddingX={1} flexDirection="column">
             {OWN_EDITOR && Client ? (
-              <Client
-                key="message"
-                module="./editor.tsx"
-                width={textCols}
-                height={messageRows}
-                props={{
-                  // Control characters (from a binary paste, say) are refused by the surface: never handed over.
-                  value: draft.slice(0, PASTE_MAX).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ''),
-                  placeholder: `Message (commit on ${repo.branch})`,
-                  hint: [
-                    ['Ctrl+Enter', 'commit'],
-                    ['Enter', 'new line'],
-                    ['Ctrl+V', 'paste'],
-                    ['Tab', 'leave'],
-                  ],
-                  blurs: messageBlurs,
-                  ...(pasted ? { cursor: pasted.cursor, cursorForLength: pasted.length } : {}),
-                }}
-              />
+              // Its cursor, wrapping and mouse count in monospaced cells.
+              <Box mono>
+                <Client
+                  key="message"
+                  module="./editor.tsx"
+                  width={textCols}
+                  height={messageRows}
+                  props={{
+                    // Control characters (from a binary paste, say) are refused by the surface: never handed over.
+                    value: draft.slice(0, PASTE_MAX).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ''),
+                    placeholder: `Message (commit on ${repo.branch})`,
+                    hint: [
+                      ['Ctrl+Enter', 'commit'],
+                      ['Enter', 'new line'],
+                      ['Ctrl+V', 'paste'],
+                      ['Tab', 'leave'],
+                    ],
+                    blurs: messageBlurs,
+                    ...(pasted ? { cursor: pasted.cursor, cursorForLength: pasted.length } : {}),
+                  }}
+                />
+              </Box>
             ) : isEditing ? (
               <Input
                 key="message"
@@ -1501,7 +1514,7 @@ export const register: Register = on => {
               </Box>
             )}
           </Box>
-          <Box width={inner} justifyContent="space-between">
+          <Box width={fillWidth} justifyContent="space-between">
             <Box gap={2}>
               <Button key="commit" plain onPress={() => commit($, draft)}>
                 {canCommit ? (
@@ -1562,7 +1575,7 @@ export const register: Register = on => {
               </Box>
             ) : (
               <Box flexDirection="column">
-                <Box borderStyle="round" borderColor="permission" width={inner} paddingX={1}>
+                <Box borderStyle="round" borderColor="permission" width={fillWidth} paddingX={1}>
                   <Input
                     key="g-message"
                     rows={Math.min(8, Math.max(3, reword.split('\n').length + 1))}
@@ -1618,7 +1631,7 @@ export const register: Register = on => {
 
               return (
                 <Box key={`row-pr:${pr.number}`} flexDirection="column">
-                  <Box width={inner} justifyContent="space-between">
+                  <Box width={fillWidth} justifyContent="space-between">
                     <Button key={`pr:${pr.number}`} plain dimColor={!isOwn && !isPicked} onPress={() => update($, prPicked, at => (at === pr.number ? null : pr.number))}>
                       <Text color={isPicked ? 'permission' : undefined}>{isPicked ? '❯ ' : '  '}</Text>
                       <Text color="suggestion">{`#${pr.number}  `}</Text>
@@ -1649,7 +1662,7 @@ export const register: Register = on => {
             { key: 'b-stash', label: '[⊟ Stash]', press: () => act($, repo.path, ['stash', 'push', '-u'], 'Stashed changes') },
             { key: 'b-pop', label: '[⊞ Pop]', press: () => act($, repo.path, ['stash', 'pop'], 'Popped stash') },
           ], true)}
-          <Box borderStyle="round" borderDimColor width={inner} paddingX={1}>
+          <Box borderStyle="round" borderDimColor width={fillWidth} paddingX={1}>
             <Input
               key="new-branch"
               placeholder="Find or create a branch"
@@ -1940,7 +1953,7 @@ export const register: Register = on => {
             const isPicked = f === pickedReview
 
             return (
-              <Box key={`row-v:${f.path}`} width={inner} justifyContent="space-between">
+              <Box key={`row-v:${f.path}`} width={fillWidth} justifyContent="space-between">
                 <Button key={`v:${f.path}`} plain onPress={() => select($, { file: f.path, isStaged: false })}>
                   <Text color={isPicked ? 'permission' : undefined}>{isPicked ? '❯ ' : '  '}</Text>
                   <Text color={codeColor(f.code)}>{f.code}</Text>
@@ -2001,8 +2014,10 @@ export const register: Register = on => {
         ? 'esc leave field'
         : [hints, '←→ tabs', '↑↓ rows', s.file !== null ? 'esc close diff' : current === 'settings' && page ? '' : 'esc close'].filter(Boolean).join(' · ')
       const hintRows = Math.max(1, Math.ceil(textWidth(hintText) / Math.max(1, width - 2)))
-      viewRows = Math.max(3, e.props.scroll.bodyRows - headerRows - 1 - hintRows)
-      maxOffset = Math.max(0, bodyLines - viewRows)
+      if (isTerminal) {
+        viewRows = Math.max(3, e.props.scroll.bodyRows - headerRows - 1 - hintRows)
+        maxOffset = Math.max(0, bodyLines - viewRows)
+      }
       const offset = Math.max(0, Math.min(await read($, bodyOffset), maxOffset)) || 0
 
       // The tab row fits the sidebar's width: icons and words while they fit, then words only,
@@ -2015,15 +2030,16 @@ export const register: Register = on => {
 
       // Laid out as Claude Code's own /plugin screen, drawn exactly as tall as the pane's window:
       // a rule, the tabs, a rule, the repo picker, the branch line, then the body (which scrolls by
-      // bodyOffset under a fixed header) and the key hints pinned at the bottom.
+      // bodyOffset under a fixed header) and the key hints pinned at the bottom. Off the terminal it
+      // is as tall as it needs, for the app to scroll, with no rules or key hints.
       return (
-        <Box flexDirection="column" height={e.props.scroll.bodyRows} paddingX={1}>
+        <Box flexDirection="column" height={isTerminal ? e.props.scroll.bodyRows : undefined} paddingX={1}>
           {rule}
           <Box gap={1}>
             {TABS.map(t => (
               <Button
                 key={`tab-${t.id}`}
-                plain
+                {...(isTerminal || t.id !== current ? { plain: true as const } : { variant: 'primary' as const })}
                 onPress={async () => {
                   await update($, tab, () => t.id)
                   await update($, settingsPage, () => null)
@@ -2031,7 +2047,9 @@ export const register: Register = on => {
                   void refresh($).catch(() => undefined)
                 }}
               >
-                {t.id === current ? (
+                {!isTerminal ? (
+                  tabText(t, fit)
+                ) : t.id === current ? (
                   <Text bold backgroundColor="permission" color="inverseText">{` ${tabText(t, fit)} `}</Text>
                 ) : (
                   <Text>{` ${tabText(t, fit)} `}</Text>
@@ -2039,7 +2057,7 @@ export const register: Register = on => {
               </Button>
             ))}
           </Box>
-          {rule}
+          {rule || blank}
           {/* The repos, the open one marked. */}
           {hasRepos && (
             <Box flexWrap="wrap" columnGap={2}>
@@ -2054,7 +2072,7 @@ export const register: Register = on => {
           {blank}
           {/* Over the scrolling body, so it stays in sight; a long branch loses its middle, never its sync. */}
           {hasBranchLine && (
-            <Box width={inner} justifyContent="space-between">
+            <Box width={fillWidth} justifyContent="space-between">
               <Box flexShrink={1}>
                 <Text wrap="truncate-end">
                   <Text color="permission">⎇ </Text>
@@ -2080,14 +2098,18 @@ export const register: Register = on => {
             </Box>
           )}
           {hasBranchLine && blank}
-          <Box flexDirection="column" flexGrow={1} flexShrink={1} overflow="hidden">
-            <Box flexDirection="column" flexShrink={0} marginTop={-offset}>
-              {body}
+          {isTerminal ? (
+            <Box flexDirection="column" flexGrow={1} flexShrink={1} overflow="hidden">
+              <Box flexDirection="column" flexShrink={0} marginTop={-offset}>
+                {body}
+              </Box>
             </Box>
-          </Box>
+          ) : (
+            body
+          )}
           {rule}
           {/* Too narrow to dock, the pane sits above the prompt; this takes the whole window instead. */}
-          {e.props.placement === 'inline' ? (
+          {!isTerminal ? null : e.props.placement === 'inline' ? (
             <Box justifyContent="space-between" gap={2}>
               <Box flexShrink={1}>
                 <Text dimColor wrap="wrap">{hintText}</Text>

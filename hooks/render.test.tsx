@@ -980,3 +980,39 @@ test('our bands sit below third-party ones, gitsight then threads, whatever orde
 test('without a gitsight row the band is left as it came', async ($, on) => {
   expect(await stack($, on, ['threads', 'ponytail'])).toEqual(['threads', 'ponytail'])
 })
+
+// What only the terminal can draw: rules made of dashes, and key hints.
+const TERMINAL_ONLY = /──|←→|↑↓/
+
+test('off the terminal, the band and every tab draw without rules, key hints or a fixed height', async ($, on) => {
+  const placements: unknown[] = []
+  on('ui.open', (_: unknown, e: { placement?: string }) => {
+    placements.push(e.placement)
+    return { value: { isPlaced: true } }
+  })
+  await start($, on)
+  for (const surface of ['desktop', 'vscode'] as const) {
+    const band = await $.ui.mount({ ...BAND, surface } as any)
+    expect(await band.find({ type: 'Text', text: /▣ app/ })).toBeDefined()
+    expect(await band.find({ type: 'Text', text: TERMINAL_ONLY })).toBeUndefined()
+    expect(await band.find({ type: 'Text', text: '  ·  ' })).toBeUndefined()
+    // 80 columns is too narrow for a terminal to dock; an app docks it anyway.
+    await band.press({ key: 'name' })
+    expect(placements.at(-1)).toBeUndefined()
+    await band.unmount()
+
+    const ui = await $.ui.mount({ ...PANE, surface, props: { ...PANE.props, scroll: { offset: 0, bodyRows: 6 } } } as any)
+    for (const id of ['review', 'changes', 'graph', 'branches', 'settings']) {
+      await ui.press({ key: `tab-${id}` })
+      expect(await ui.find({ type: 'Text', text: TERMINAL_ONLY })).toBeUndefined()
+      expect((await ui.find({ key: `tab-${id}` }))?.props.variant).toBe('primary')
+      const boxes = await ui.findAll({ type: 'Box' })
+      expect(boxes.some((b: any) => b.props.height === 6 || b.props.overflow === 'hidden')).toBe(false)
+    }
+    await ui.unmount()
+  }
+  const band = await $.ui.mount(BAND)
+  await band.press({ key: 'name' })
+  expect(placements.at(-1)).toBe('full')
+  await band.unmount()
+})
